@@ -1810,3 +1810,10 @@ echo 2048 | $X numfmt --to=iec
 # pr
 printf '1\n2\n3\n4\n5\n6\n' | $X pr -t -3
 printf '1\n2\n3\n' | $X pr -t -n
+# diff cmp
+printf 'a\nb\nc\n' > d1; printf 'a\nx\nc\n' > d2; $X diff d1 d2
+printf 'a\nb\nc\n' > d1; printf 'a\nx\nc\n' > d2; $X diff -q d1 d2
+printf 'a\nb\nc\n' > d1; printf 'a\nx\nc\n' > d2; $X diff -u --label one --label two d1 d2
+printf 'a\nb\nc\n' > d1; printf 'a\nx\nc\n' > d2; $X diff -c --label one --label two d1 d2 | tail -n +3
+printf 'abc' > c1; printf 'abd' > c2; $X cmp -l c1 c2
+printf 'abc' > c1; printf 'abd' > c2; $X cmp c1 c2
