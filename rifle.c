@@ -809,11 +809,11 @@ static int t_nproc(int argc, char **argv)
     }
     if (!n) {
         unsigned long mask[16], limit;
-        int i, k;
+        int i;
         if (!all && (n = omp_value("OMP_NUM_THREADS"))) goto done;
         memset(mask, 0, sizeof mask);
         if (sched_getaffinity(0, sizeof mask, mask) < 0) n = 1;
-        else for (i = 0; i < 16; i++) for (k = 0; k < 64; k++) if (mask[i] >> k & 1) n++;
+        else for (i = 0; i < 16; i++) n += __builtin_popcountl(mask[i]);
         if (!all && (limit = omp_value("OMP_THREAD_LIMIT")) && limit < n) n = limit;
         if (!n) n = 1;
     }
@@ -7177,12 +7177,26 @@ static int t_tsort(int argc, char **argv)
 
 typedef unsigned long long u64;
 
+#ifdef __i386__
+static u64 mulmod(u64 a, u64 b, u64 m)
+{
+    u64 r = 0;
+    a %= m;
+    while (b) {
+        if (b & 1) r = r >= m - a ? r - (m - a) : r + a;
+        a = a >= m - a ? a - (m - a) : a + a;
+        b >>= 1;
+    }
+    return r;
+}
+#else
 static u64 mulmod(u64 a, u64 b, u64 m)
 {
     u64 r;
     __asm__("mulq %2\n divq %3" : "=&d"(r), "+a"(a) : "r"(b), "r"(m) : "cc");
     return r;
 }
+#endif
 
 static u64 powmod(u64 b, u64 e, u64 m)
 {
