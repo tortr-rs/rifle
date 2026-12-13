@@ -66,6 +66,85 @@ static int finish_stdout(void)
     return 0;
 }
 
+//ptx
+struct ptx_e { char *s; int o; } ptx_v[4096];
+int ptx_cmp(const void *a, const void *b) {
+    const struct ptx_e *x = a, *y = b;
+    return strcmp(x->s + x->o, y->s + y->o);
+}
+int cmd_ptx(int argc, char **argv) {
+    FILE *f = (argc > 1 && argv[1][0] != '-') ? fopen(argv[1], "r") : stdin;
+    if (!f) return 1;
+    char b[256]; int n = 0;
+    while (fgets(b, sizeof(b), f) && n < 4096) {
+        b[strcspn(b, "\r\n")] = 0;
+        char *s = strdup(b);
+        for (int i = 0; s[i]; i++)
+            if ((i == 0 || s[i-1] == ' ') && s[i] != ' ' && n < 4096)
+                ptx_v[n++] = (struct ptx_e){s, i};
+    }
+    qsort(ptx_v, n, sizeof(*ptx_v), ptx_cmp);
+    for (int i = 0; i < n; i++)
+        printf("%35.*s   %.35s\n", ptx_v[i].o, ptx_v[i].s, ptx_v[i].s + ptx_v[i].o);
+    return 0;
+}
+
+//joey editor
+    int cmd_joey(int argc, char **argv) {
+    if (argc < 2) return 1;
+    char c, seq[2];
+    int len = 0, pos = 0, cap = 65536;
+    char *buf = xmalloc(cap);                     /* grows as needed: no size limit */
+    FILE *f = fopen(argv[1], "r");
+    if (f) {
+        size_t r;
+        while ((r = fread(buf + len, 1, cap - len, f)) > 0) {
+            len += r;
+            if (len == cap) { cap *= 2; buf = xrealloc(buf, cap); }
+        }
+        fclose(f);
+    }
+
+    struct termios orig, raw;
+    tcgetattr(0, &orig); raw = orig;
+    raw.c_lflag &= ~(ECHO | ICANON | ISIG);
+    raw.c_iflag &= ~(IXON | ICRNL);
+    tcsetattr(0, TCSAFLUSH, &raw);
+
+    while (1) {
+        int r = 2, col = 1;
+        for (int i = 0; i < pos; i++)
+            if (buf[i] == '\n') { r++; col = 1; } else col++;
+        dprintf(1, "\x1b[2J\x1b[H\x1b[7m joey: %s  [^S Save  ^X Exit] \x1b[0m\n", argv[1]);
+        write(1, buf, len);
+        dprintf(1, "\x1b[%d;%dH", r, col);
+
+        if (read(0, &c, 1) <= 0 || c == 24) break;
+        if (c == 19) {
+            if ((f = fopen(argv[1], "w"))) { fwrite(buf, 1, len, f); fclose(f); }
+        } else if (c == 27 && read(0, seq, 2) == 2 && seq[0] == '[') {
+            if (seq[1] == 'D' && pos > 0) pos--;
+            else if (seq[1] == 'C' && pos < len) pos++;
+            else if (seq[1] == 'A') while (pos > 0 && buf[--pos] != '\n');
+            else if (seq[1] == 'B') while (pos < len && buf[pos++] != '\n');
+        } else if ((c == 127 || c == 8) && pos > 0) {
+            memmove(buf + pos - 1, buf + pos, len - pos);
+            pos--; len--;
+        } else if (c == '\r' || (c >= 32 && c < 127)) {
+            if (len + 1 >= cap) { cap *= 2; buf = xrealloc(buf, cap); }
+            memmove(buf + pos + 1, buf + pos, len - pos);
+            buf[pos++] = (c == '\r') ? '\n' : c;
+            len++;
+        }
+    }
+
+    tcsetattr(0, TCSAFLUSH, &orig);
+    write(1, "\x1b[2J\x1b[H", 7);
+    free(buf);
+    return 0;
+}
+
+
 /* ---- options ----
  * getopt_long, more or less: options between operands, -abc and -s5, --name=x, short forms of long names.
  * a leading + in the short list stops at the first operand. what's left lands in ops */
@@ -9669,6 +9748,131 @@ static int t_kill(int argc, char **argv)
     return bad;
 }
 
+/* ---- peek ----
+ * the pager. the whole file (or stdin) goes into memory, a screenful shows, keys move it:
+ * j, down, enter: a line down   k, up: a line up   space, f: a page down   b: a page up
+ * g / G: top / bottom   /text: search   n: next match   q: quit
+ * when stdout isn't a terminal it's just cat */
+
+struct pk_row { const char *s; size_t n; };
+static struct pk_row *pk_row;
+static size_t pk_nrows;
+static int pk_h, pk_w;
+
+/* cut the text into screen rows: a line longer than the screen goes on the next row */
+static void pk_wrap(const char *b, size_t len)
+{
+    size_t cap = 1024, i = 0;
+    pk_nrows = 0;
+    pk_row = xrealloc(pk_row, cap * sizeof *pk_row);
+    while (i < len || (i == len && pk_nrows == 0)) {
+        size_t start = i; int col = 0;
+        while (i < len && b[i] != '\n') {
+            int w = b[i] == '\t' ? 8 - col % 8 : ((unsigned char)b[i] & 0xC0) == 0x80 ? 0 : 1;
+            if (col + w > pk_w) break;
+            col += w; i++;
+        }
+        if (pk_nrows == cap) { cap *= 2; pk_row = xrealloc(pk_row, cap * sizeof *pk_row); }
+        pk_row[pk_nrows].s = b + start; pk_row[pk_nrows].n = i - start; pk_nrows++;
+        if (i < len && b[i] == '\n') { i++; if (i == len) break; }
+        if (i >= len) break;
+    }
+}
+
+static int pk_size(int tty)
+{
+    struct winsize ws; int h = 24, w = 80;
+    if (ioctl(tty, TIOCGWINSZ, &ws) == 0 && ws.ws_row && ws.ws_col) { h = ws.ws_row; w = ws.ws_col; }
+    if (h == pk_h && w == pk_w) return 0;
+    pk_h = h; pk_w = w;
+    return 1;
+}
+
+static int pk_find(const char *pat, size_t from)
+{
+    size_t m = strlen(pat), r, j;
+    if (!m) return -1;
+    for (r = from; r < pk_nrows; r++)
+        for (j = 0; j + m <= pk_row[r].n; j++)
+            if (!memcmp(pk_row[r].s + j, pat, m)) return (int)r;
+    return -1;
+}
+
+static int t_peek(int argc, char **argv)
+{
+    char *buf = NULL, *all = NULL, pat[256] = "", c;
+    size_t len = 0, alen = 0, top = 0;
+    int i, tty, body;
+    const char *name = "stdin";
+    struct termios orig, raw;
+    opts_reset();
+    while (getopts(argc, argv, "", NULL)) {}
+    if (!nops) { if (read_all(0, &all, &alen) < 0) die(1, "-: %s", strerror(errno)); }
+    else for (i = 0; i < nops; i++) {
+        int fd = open_input(ops[i]);
+        if (fd < 0 || read_all(fd, &buf, &len) < 0) die(1, "%s: %s", ops[i], strerror(errno));
+        if (fd) close(fd);
+        all = xrealloc(all, alen + len + 1); memcpy(all + alen, buf, len); alen += len; all[alen] = 0;
+        free(buf);
+        name = ops[0];
+    }
+    if (!isatty(1)) { fwrite(all, 1, alen, stdout); return finish_stdout(); }
+    if ((tty = open("/dev/tty", O_RDONLY)) < 0) die(1, "/dev/tty: %s", strerror(errno));
+    tcgetattr(tty, &orig); raw = orig;
+    raw.c_lflag &= ~(ECHO | ICANON);
+    tcsetattr(tty, TCSAFLUSH, &raw);
+    fputs("\x1b[?1049h", stdout);                           /* own screen, the old one comes back on q */
+    for (;;) {
+        if (pk_size(1)) pk_wrap(all, alen);
+        body = pk_h - 1;
+        if (pk_nrows <= (size_t)body) top = 0;
+        else if (top > pk_nrows - body) top = pk_nrows - body;
+        fputs("\x1b[H\x1b[2J", stdout);
+        for (i = 0; i < body && top + i < pk_nrows; i++) {
+            fwrite(pk_row[top + i].s, 1, pk_row[top + i].n, stdout);
+            fputs("\r\n", stdout);
+        }
+        printf("\x1b[%d;1H\x1b[7m %s  %zu-%zu/%zu  %s \x1b[0m", pk_h, name, pk_nrows ? top + 1 : 0,
+               top + i, pk_nrows, top + i >= pk_nrows ? "(end) q quit" : "q quit  / search");
+        fflush(stdout);
+        if (read(tty, &c, 1) <= 0 || c == 'q') break;
+        if (c == 'j' || c == '\n' || c == '\r') top++;
+        else if (c == 'k' && top) top--;
+        else if (c == ' ' || c == 'f') top += body;
+        else if (c == 'b') top = top > (size_t)body ? top - body : 0;
+        else if (c == 'g') top = 0;
+        else if (c == 'G') top = pk_nrows;
+        else if (c == 27) {                                     /* arrows and page keys */
+            char s[3] = "";
+            if (read(tty, s, 1) == 1 && s[0] == '[' && read(tty, s + 1, 1) == 1) {
+                if (s[1] == 'B') top++;
+                else if (s[1] == 'A' && top) top--;
+                else if (s[1] == '6' || s[1] == '5') {
+                    read(tty, s + 2, 1);                        /* the ~ */
+                    if (s[1] == '6') top += body; else top = top > (size_t)body ? top - body : 0;
+                }
+            }
+        } else if (c == '/' || c == 'n') {
+            int r;
+            if (c == '/') {
+                size_t n = 0;
+                printf("\x1b[%d;1H\x1b[2K/", pk_h); fflush(stdout);
+                while (read(tty, &c, 1) == 1 && c != '\n' && c != '\r') {
+                    if ((c == 127 || c == 8) && n) { n--; fputs("\b \b", stdout); }
+                    else if (c >= 32 && n < sizeof pat - 1) { pat[n++] = c; putchar(c); }
+                    fflush(stdout);
+                }
+                pat[n] = 0;
+                r = pk_find(pat, top);
+            } else r = pk_find(pat, top + 1);
+            if (r >= 0) top = r;
+        }
+    }
+    fputs("\x1b[?1049l", stdout); fflush(stdout);
+    tcsetattr(tty, TCSAFLUSH, &orig);
+    return 0;
+}
+
 /* ---- pathchk ---- */
 
 static int t_pathchk(int argc, char **argv)
@@ -12508,6 +12712,837 @@ static int t_tree(int argc, char **argv)
     return finish_stdout() ? 1 : 0;
 }
 
+/* ---- setsid usleep nologin mountpoint flock uuidgen ---- */
+
+static int t_setsid(int argc, char **argv)
+{
+    int i = 1, ctty = 0, wait_f = 0, j;
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        if (!strcmp(a, "--version")) { printf("setsid (rifle) " VERSION "\n"); return 0; }
+        if (!strcmp(a, "--")) { i++; break; }
+        if (a[0] != '-' || !a[1]) break;
+        for (j = 1; a[j]; j++) {
+            if (a[j] == 'c') ctty = 1;
+            else if (a[j] == 'w') wait_f = 1;
+            else die(1, "invalid option -- '%c'", a[j]);
+        }
+    }
+    if (i >= argc) missing_operand();
+    if (getpgrp() == getpid()) {
+        pid_t p = fork();
+        if (p < 0) die(1, "fork: %s", strerror(errno));
+        if (p > 0) {
+            int ws;
+            if (wait_f && waitpid(p, &ws, 0) == p) return WIFEXITED(ws) ? WEXITSTATUS(ws) : 128;
+            return 0;
+        }
+    }
+    setsid();
+    if (ctty) ioctl(0, TIOCSCTTY, 0);
+    execvp(argv[i], argv + i);
+    die(127, "%s: %s", argv[i], strerror(errno));
+}
+
+static int t_usleep(int argc, char **argv)
+{
+    unsigned long us;
+    struct timespec ts;
+    if (argc == 2 && !strcmp(argv[1], "--help")) { print_usage(); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "--version")) { printf("usleep (rifle) " VERSION "\n"); return 0; }
+    if (argc != 2) { say("missing operand"); usage_error(); }
+    if (!parse_ulong(argv[1], &us)) die(1, "invalid number '%s'", argv[1]);
+    ts.tv_sec = us / 1000000;
+    ts.tv_nsec = (us % 1000000) * 1000;
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) ;
+    return 0;
+}
+
+static int t_nologin(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    puts("This account is not available.");
+    return 1;
+}
+
+static int t_mountpoint(int argc, char **argv)
+{
+    static const struct opt lo[] = { { "quiet", 0, 'q' }, { NULL, 0, 0 } };
+    int c, quiet = 0, dev = 0, fs = 0, ismp;
+    struct stat st, pst;
+    char parent[PATH_MAX];
+    opts_reset();
+    while ((c = getopts(argc, argv, "qdx", lo)))
+        switch (c) { case 'q': quiet = 1; break; case 'd': dev = 1; break; case 'x': fs = 1; break; }
+    if (!nops) missing_operand();
+    if (nops > 1) extra_operand(ops[1]);
+    if (stat(ops[0], &st) < 0) { if (!quiet) perr("%s", ops[0]); return 1; }
+    if (fs) {
+        if (!S_ISBLK(st.st_mode)) { if (!quiet) say("%s: not a block device", ops[0]); return 1; }
+        printf("%u:%u\n", major(st.st_rdev), minor(st.st_rdev));
+        return finish_stdout() ? 1 : 0;
+    }
+    if (!S_ISDIR(st.st_mode)) { if (!quiet) say("%s: not a directory", ops[0]); return 1; }
+    snprintf(parent, sizeof parent, "%s/..", ops[0]);
+    if (stat(parent, &pst) < 0) { if (!quiet) perr("%s", parent); return 1; }
+    ismp = st.st_dev != pst.st_dev || st.st_ino == pst.st_ino;
+    if (dev) { printf("%u:%u\n", major(st.st_dev), minor(st.st_dev)); return finish_stdout() ? 1 : !ismp; }
+    if (!quiet) printf("%s is %sa mountpoint\n", ops[0], ismp ? "" : "not ");
+    return finish_stdout() ? 1 : !ismp;
+}
+
+static int t_flock(int argc, char **argv)
+{
+    int i = 1, j, mode = LOCK_EX, nb = 0, fd, st = 0;
+    char *end;
+    long fdnum;
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        if (!strcmp(a, "--version")) { printf("flock (rifle) " VERSION "\n"); return 0; }
+        if (!strcmp(a, "--")) { i++; break; }
+        if (a[0] != '-' || !a[1]) break;
+        for (j = 1; a[j]; j++)
+            switch (a[j]) {
+            case 's': mode = LOCK_SH; break;
+            case 'x': case 'e': mode = LOCK_EX; break;
+            case 'u': mode = LOCK_UN; break;
+            case 'n': case 'w': nb = LOCK_NB; break;
+            default: die(1, "invalid option -- '%c'", a[j]);
+            }
+    }
+    if (i >= argc) missing_operand();
+    fdnum = strtol(argv[i], &end, 10);
+    if (argv[i][0] && *end == 0) fd = (int)fdnum;
+    else {
+        fd = open(argv[i], O_RDWR | O_CREAT, 0600);
+        if (fd < 0) fd = open(argv[i], O_RDONLY | O_CREAT, 0600);
+        if (fd < 0) die(1, "%s: %s", argv[i], strerror(errno));
+    }
+    i++;
+    if (flock(fd, mode | nb) < 0) {
+        if (nb && (errno == EWOULDBLOCK || errno == EAGAIN)) return 1;
+        die(1, "flock: %s", strerror(errno));
+    }
+    if (i >= argc) return 0;
+    {
+        pid_t p = fork();
+        int ws;
+        if (p < 0) die(1, "fork: %s", strerror(errno));
+        if (p == 0) {
+            if (!strcmp(argv[i], "-c") && i + 1 < argc) execlp("sh", "sh", "-c", argv[i + 1], (char *)0);
+            else execvp(argv[i], argv + i);
+            _exit(127);
+        }
+        waitpid(p, &ws, 0);
+        st = WIFEXITED(ws) ? WEXITSTATUS(ws) : 128;
+    }
+    return st;
+}
+
+static int t_uuidgen(int argc, char **argv)
+{
+    unsigned char b[16];
+    int fd, i, r = 0;
+    if (argc == 2 && !strcmp(argv[1], "--help")) { print_usage(); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "--version")) { printf("uuidgen (rifle) " VERSION "\n"); return 0; }
+    fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) die(1, "/dev/urandom: %s", strerror(errno));
+    while (r < 16) { int n = read(fd, b + r, 16 - r); if (n <= 0) die(1, "/dev/urandom: short read"); r += n; }
+    close(fd);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    for (i = 0; i < 16; i++) {
+        printf("%02x", b[i]);
+        if (i == 3 || i == 5 || i == 7 || i == 9) putchar('-');
+    }
+    putchar('\n');
+    return finish_stdout() ? 1 : 0;
+}
+
+/* ---- dos2unix unix2dos mesg reset cttyhack chvt deallocvt eject ---- */
+
+/* these ioctl numbers are the same on every Linux arch rifle builds for */
+#define RF_VT_ACTIVATE    0x5606
+#define RF_VT_WAITACTIVE  0x5607
+#define RF_VT_DISALLOCATE 0x5608
+#define RF_CDROMEJECT     0x5309
+
+static int crlf_convert(int fd, int tod, int out)
+{
+    char *in, *o; size_t len, n = 0, i;
+    if (read_all(fd, &in, &len) < 0) return -1;
+    o = xmalloc(len * 2 + 1);
+    for (i = 0; i < len; i++) {
+        char c = in[i];
+        if (c == '\r') continue;          /* drop every CR, then re-add for dos */
+        if (tod && c == '\n') o[n++] = '\r';
+        o[n++] = c;
+    }
+    free(in);
+    { int r = write_all(out, o, n); free(o); return r; }
+}
+
+static int t_dos2unix(int argc, char **argv)
+{
+    int tod = prog[0] == 'u', i = 1, st = 0;
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        if (!strcmp(a, "--version")) { printf("%s (rifle) " VERSION "\n", prog); return 0; }
+        if (!strcmp(a, "--")) { i++; break; }
+        if (a[0] != '-' || !a[1]) break;
+        if (!strcmp(a, "-u")) tod = 0;
+        else if (!strcmp(a, "-d")) tod = 1;
+        else die(1, "invalid option '%s'", a);
+    }
+    if (i >= argc) {
+        if (crlf_convert(0, tod, 1) < 0) { perr("standard input"); return 1; }
+        return finish_stdout() ? 1 : 0;
+    }
+    for (; i < argc; i++) {
+        struct stat sb;
+        char tmp[PATH_MAX];
+        int fd = open(argv[i], O_RDONLY), tf;
+        if (fd < 0) { perr("%s", argv[i]); st = 1; continue; }
+        snprintf(tmp, sizeof tmp, "%s.XXXXXX", argv[i]);
+        tf = mkstemp(tmp);
+        if (tf < 0) { perr("%s", argv[i]); close(fd); st = 1; continue; }
+        if (!fstat(fd, &sb)) fchmod(tf, sb.st_mode & 07777);
+        if (crlf_convert(fd, tod, tf) < 0) { perr("%s", argv[i]); close(fd); close(tf); unlink(tmp); st = 1; continue; }
+        close(fd); close(tf);
+        if (rename(tmp, argv[i]) < 0) { perr("%s", argv[i]); unlink(tmp); st = 1; }
+    }
+    return st;
+}
+
+static int t_mesg(int argc, char **argv)
+{
+    char *name;
+    struct stat st;
+    int yes;
+    if (argc >= 2 && !strcmp(argv[1], "--help")) { print_usage(); return 0; }
+    name = isatty(2) ? ttyname(2) : isatty(1) ? ttyname(1) : isatty(0) ? ttyname(0) : NULL;
+    if (!name) { say("not a tty"); return 2; }
+    if (stat(name, &st) < 0) { perr("%s", name); return 2; }
+    yes = (st.st_mode & S_IWGRP) != 0;
+    if (argc < 2) {
+        printf("is %s\n", yes ? "y" : "n");
+        return finish_stdout() ? 2 : !yes;
+    }
+    if (!strcmp(argv[1], "y")) { if (chmod(name, (st.st_mode | S_IWGRP) & 07777) < 0) { perr("%s", name); return 2; } return 0; }
+    if (!strcmp(argv[1], "n")) { if (chmod(name, st.st_mode & ~(S_IWGRP | S_IWOTH) & 07777) < 0) { perr("%s", name); return 2; } return 0; }
+    say("invalid argument '%s'", argv[1]);
+    usage_error();
+}
+
+static int t_reset(int argc, char **argv)
+{
+    struct termios t;
+    (void)argc; (void)argv;
+    if (isatty(0) && !tcgetattr(0, &t)) {
+        t.c_iflag |= ICRNL | BRKINT;
+        t.c_iflag &= ~(IGNBRK | INLCR | IGNCR | IXOFF);
+        t.c_oflag |= OPOST | ONLCR;
+        t.c_lflag |= ISIG | ICANON | ECHO;
+        t.c_lflag &= ~ECHONL;
+        t.c_cc[VMIN] = 1;
+        t.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &t);
+    }
+    write_all(1, "\033c", 2);          /* RIS: reset the terminal */
+    return 0;
+}
+
+static int t_cttyhack(int argc, char **argv)
+{
+    char *name;
+    int fd;
+    if (argc < 2) { say("missing command"); usage_error(); }
+    name = isatty(0) ? ttyname(0) : NULL;
+    setsid();
+    fd = name ? open(name, O_RDWR) : -1;
+    if (fd < 0) fd = open("/dev/console", O_RDWR);
+    if (fd >= 0) { ioctl(fd, TIOCSCTTY, (void *)1); if (fd > 2) close(fd); }
+    execvp(argv[1], argv + 1);
+    die(127, "%s: %s", argv[1], strerror(errno));
+}
+
+static int vt_master(void)
+{
+    int fd = open("/dev/tty", O_RDWR);
+    if (fd < 0) fd = open("/dev/tty0", O_RDWR);
+    if (fd < 0) fd = open("/dev/console", O_RDWR);
+    return fd;
+}
+
+static int t_chvt(int argc, char **argv)
+{
+    unsigned long n;
+    int fd;
+    if (argc != 2) { say("need a single VT number"); usage_error(); }
+    if (!parse_ulong(argv[1], &n)) die(1, "invalid VT number '%s'", argv[1]);
+    if ((fd = vt_master()) < 0) die(1, "cannot open console: %s", strerror(errno));
+    if (ioctl(fd, RF_VT_ACTIVATE, (void *)(long)n) < 0) die(1, "VT_ACTIVATE: %s", strerror(errno));
+    if (ioctl(fd, RF_VT_WAITACTIVE, (void *)(long)n) < 0) die(1, "VT_WAITACTIVE: %s", strerror(errno));
+    close(fd);
+    return 0;
+}
+
+static int t_deallocvt(int argc, char **argv)
+{
+    int fd, i, st = 0;
+    if ((fd = vt_master()) < 0) die(1, "cannot open console: %s", strerror(errno));
+    if (argc < 2) { if (ioctl(fd, RF_VT_DISALLOCATE, 0) < 0) { perr("VT_DISALLOCATE"); st = 1; } }
+    else for (i = 1; i < argc; i++) {
+        unsigned long n;
+        if (!parse_ulong(argv[i], &n)) { say("invalid VT '%s'", argv[i]); st = 1; continue; }
+        if (ioctl(fd, RF_VT_DISALLOCATE, (void *)(long)n) < 0) { perr("VT %lu", n); st = 1; }
+    }
+    close(fd);
+    return st;
+}
+
+static int t_eject(int argc, char **argv)
+{
+    const char *dev = "/dev/cdrom";
+    int fd, i, e;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--help")) { print_usage(); return 0; }
+        if (argv[i][0] != '-') dev = argv[i];
+    }
+    if ((fd = open(dev, O_RDONLY | O_NONBLOCK)) < 0) die(1, "%s: %s", dev, strerror(errno));
+    if (ioctl(fd, RF_CDROMEJECT, 0) < 0) { e = errno; close(fd); die(1, "%s: %s", dev, strerror(e)); }
+    close(fd);
+    return 0;
+}
+
+/* ---- pidof pgrep pkill killall pwdx pmap ---- */
+
+static int proc_slurp(int pid, const char *file, char *buf, int sz)
+{
+    char path[64];
+    int fd, n;
+    snprintf(path, sizeof path, "/proc/%d/%s", pid, file);
+    if ((fd = open(path, O_RDONLY)) < 0) return -1;
+    n = read(fd, buf, sz - 1);
+    close(fd);
+    if (n < 0) n = 0;
+    buf[n] = 0;
+    return n;
+}
+
+static void proc_comm(int pid, char *buf, int sz)
+{
+    int n = proc_slurp(pid, "comm", buf, sz);
+    if (n > 0 && buf[n - 1] == '\n') buf[n - 1] = 0;
+    else if (n <= 0) buf[0] = 0;
+}
+
+/* cmdline with NULs turned to spaces; falls back to comm for kernel threads */
+static void proc_cmdline(int pid, char *buf, int sz, const char *comm)
+{
+    int n = proc_slurp(pid, "cmdline", buf, sz), k;
+    if (n <= 0) { strncpy(buf, comm, sz - 1); buf[sz - 1] = 0; return; }
+    for (k = 0; k < n - 1; k++) if (!buf[k]) buf[k] = ' ';
+}
+
+static int t_pidof(int argc, char **argv)
+{
+    int i = 1, single = 0, first = 1, found = 0, omit = -1, self = getpid();
+    DIR *d;
+    struct dirent *e;
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        else if (!strcmp(a, "-s")) single = 1;
+        else if (!strcmp(a, "-x")) ;
+        else if (!strcmp(a, "-o")) { if (++i < argc) omit = atoi(argv[i]); }
+        else if (!strncmp(a, "-o", 2)) omit = atoi(a + 2);
+        else if (a[0] == '-' && a[1]) ;
+        else break;
+    }
+    if (i >= argc) return 1;
+    if (!(d = opendir("/proc"))) die(1, "/proc: %s", strerror(errno));
+    while ((e = readdir(d))) {
+        int pid, j, match = 0;
+        char comm[256], cmd[1024], *base;
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        pid = atoi(e->d_name);
+        if (pid == omit || pid == self) continue;
+        proc_comm(pid, comm, sizeof comm);
+        proc_cmdline(pid, cmd, sizeof cmd, comm);
+        base = strrchr(cmd, '/'); base = base ? base + 1 : cmd;
+        for (j = i; j < argc; j++) {
+            char *w = argv[j], *wb = strrchr(w, '/');
+            if (wb) w = wb + 1;
+            if ((comm[0] && !strcmp(comm, w)) || !strcmp(base, w)) { match = 1; break; }
+        }
+        if (match) { printf(first ? "%d" : " %d", pid); first = 0; found = 1; if (single) break; }
+    }
+    closedir(d);
+    if (found) putchar('\n');
+    return finish_stdout() ? 1 : !found;
+}
+
+/* shared matcher for pgrep/pkill: returns matching pids via a callback flag */
+static int proc_match(int argc, char **argv, int start, int full, int exact, int inv, const char *pat,
+                      void (*hit)(int pid, const char *comm, void *ctx), void *ctx)
+{
+    DIR *d;
+    struct dirent *e;
+    int self = getpid(), found = 0;
+    (void)argc; (void)argv; (void)start;
+    if (!(d = opendir("/proc"))) die(1, "/proc: %s", strerror(errno));
+    while ((e = readdir(d))) {
+        int pid, m;
+        char comm[256], cmd[1024], *hay;
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        pid = atoi(e->d_name);
+        if (pid == self) continue;
+        proc_comm(pid, comm, sizeof comm);
+        if (full) { proc_cmdline(pid, cmd, sizeof cmd, comm); hay = cmd; } else hay = comm;
+        if (!hay[0]) continue;
+        m = exact ? !strcmp(hay, pat) : (strstr(hay, pat) != NULL);
+        if (inv) m = !m;
+        if (m) { hit(pid, comm, ctx); found = 1; }
+    }
+    closedir(d);
+    return found;
+}
+
+struct pg_ctx { int list, count, n; };
+static void pg_hit(int pid, const char *comm, void *v)
+{
+    struct pg_ctx *c = v;
+    c->n++;
+    if (c->count) return;
+    if (c->list) printf("%d %s\n", pid, comm);
+    else printf("%d\n", pid);
+}
+
+static int t_pgrep(int argc, char **argv)
+{
+    int i = 1, full = 0, exact = 0, inv = 0;
+    struct pg_ctx c = { 0, 0, 0 };
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        else if (!strcmp(a, "-l")) c.list = 1;
+        else if (!strcmp(a, "-f")) full = 1;
+        else if (!strcmp(a, "-x")) exact = 1;
+        else if (!strcmp(a, "-v")) inv = 1;
+        else if (!strcmp(a, "-c")) c.count = 1;
+        else if (a[0] == '-' && a[1]) ;
+        else break;
+    }
+    if (i >= argc) { say("no matching criteria specified"); usage_error(); }
+    proc_match(argc, argv, i, full, exact, inv, argv[i], pg_hit, &c);
+    if (c.count) printf("%d\n", c.n);
+    return finish_stdout() ? 1 : (c.n ? 0 : 1);
+}
+
+struct pk_ctx { int sig, n; };
+static void pk_hit(int pid, const char *comm, void *v)
+{
+    struct pk_ctx *c = v;
+    (void)comm;
+    if (kill(pid, c->sig) == 0) c->n++;
+}
+
+static int t_pkill(int argc, char **argv)
+{
+    int i = 1, full = 0, exact = 0, inv = 0;
+    struct pk_ctx c = { SIGTERM, 0 };
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        else if (!strcmp(a, "-f")) full = 1;
+        else if (!strcmp(a, "-x")) exact = 1;
+        else if (!strcmp(a, "-v")) inv = 1;
+        else if (a[0] == '-' && a[1]) { int s = sig_number(a + 1); if (s >= 0) c.sig = s; }
+        else break;
+    }
+    if (i >= argc) { say("no matching criteria specified"); usage_error(); }
+    proc_match(argc, argv, i, full, exact, inv, argv[i], pk_hit, &c);
+    return c.n ? 0 : 1;
+}
+
+static int t_killall(int argc, char **argv)
+{
+    int i = 1, sig = SIGTERM, quiet = 0, st = 1, k;
+    DIR *d;
+    struct dirent *e;
+    int self = getpid();
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        else if (!strcmp(a, "-q")) quiet = 1;
+        else if (!strcmp(a, "-l")) { for (k = 1; k < NSIGNAMES; k++) printf("%s%s", signames[k], k % 16 ? " " : "\n"); putchar('\n'); return 0; }
+        else if (a[0] == '-' && a[1]) { int s = sig_number(a + 1); if (s >= 0) sig = s; else die(1, "unknown signal '%s'", a + 1); }
+        else break;
+    }
+    if (i >= argc) { say("missing process name"); usage_error(); }
+    if (!(d = opendir("/proc"))) die(1, "/proc: %s", strerror(errno));
+    while ((e = readdir(d))) {
+        int pid, j;
+        char comm[256];
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        pid = atoi(e->d_name);
+        if (pid == self) continue;
+        proc_comm(pid, comm, sizeof comm);
+        for (j = i; j < argc; j++) if (comm[0] && !strcmp(comm, argv[j])) { if (kill(pid, sig) == 0) st = 0; break; }
+    }
+    closedir(d);
+    if (st && !quiet) say("%s: no process found", argv[i]);
+    return st;
+}
+
+static int t_pwdx(int argc, char **argv)
+{
+    int i, st = 0;
+    if (argc < 2) { say("missing PID"); usage_error(); }
+    for (i = 1; i < argc; i++) {
+        char path[64], cwd[PATH_MAX];
+        ssize_t n;
+        if (!strcmp(argv[i], "--help")) { print_usage(); return 0; }
+        snprintf(path, sizeof path, "/proc/%s/cwd", argv[i]);
+        n = readlink(path, cwd, sizeof cwd - 1);
+        if (n < 0) { printf("%s: %s\n", argv[i], strerror(errno)); st = 1; }
+        else { cwd[n] = 0; printf("%s: %s\n", argv[i], cwd); }
+    }
+    return finish_stdout() ? 1 : st;
+}
+
+static int t_pmap(int argc, char **argv)
+{
+    int i, st = 0;
+    if (argc < 2) { say("missing PID"); usage_error(); }
+    for (i = 1; i < argc; i++) {
+        char path[64], *buf;
+        size_t len, off = 0;
+        unsigned long total = 0;
+        int fd;
+        if (!strcmp(argv[i], "--help")) { print_usage(); return 0; }
+        snprintf(path, sizeof path, "/proc/%s/maps", argv[i]);
+        if ((fd = open(path, O_RDONLY)) < 0) { printf("%s: %s\n", argv[i], strerror(errno)); st = 1; continue; }
+        if (read_all(fd, &buf, &len) < 0) { close(fd); st = 1; continue; }
+        close(fd);
+        printf("%s:\n", argv[i]);
+        while (off < len) {
+            char *nl = memchr(buf + off, '\n', len - off), line[400], perms[8], name[256];
+            int ll = nl ? (int)(nl - (buf + off)) : (int)(len - off);
+            unsigned long start, end;
+            if (ll > (int)sizeof line - 1) ll = sizeof line - 1;
+            memcpy(line, buf + off, ll); line[ll] = 0;
+            perms[0] = name[0] = 0;
+            if (sscanf(line, "%lx-%lx %7s %*x %*s %*u %255[^\n]", &start, &end, perms, name) >= 3) {
+                unsigned long k = (end - start) / 1024;
+                char *nm = name;
+                while (*nm == ' ') nm++;
+                total += k;
+                printf("%016lx %6luK %s %s\n", start, k, perms, nm);
+            }
+            if (!nl) break;
+            off += ll + 1;
+        }
+        printf("total %luK\n", total);
+        free(buf);
+    }
+    return finish_stdout() ? 1 : st;
+}
+
+/* ---- xxd hexdump hd ---- */
+
+static int hex_read(int argc, char **argv, int idx, char **buf, size_t *len)
+{
+    int fd = (idx < argc && strcmp(argv[idx], "-")) ? open(argv[idx], O_RDONLY) : 0;
+    if (fd < 0) { perr("%s", argv[idx]); return -1; }
+    if (read_all(fd, buf, len) < 0) { if (fd) close(fd); perr("read error"); return -1; }
+    if (fd) close(fd);
+    return 0;
+}
+
+static void xxd_dump(const unsigned char *b, size_t len, unsigned long base, int cols, int group)
+{
+    size_t i, j;
+    if (cols <= 0) cols = 16;
+    if (group <= 0) group = 2;
+    for (i = 0; i < len; i += cols) {
+        printf("%08lx:", base + i);
+        for (j = 0; j < (size_t)cols; j++) {
+            if (j % group == 0) putchar(' ');
+            if (i + j < len) printf("%02x", b[i + j]); else printf("  ");
+        }
+        printf("  ");
+        for (j = 0; j < (size_t)cols && i + j < len; j++) {
+            unsigned char c = b[i + j];
+            putchar(c >= 32 && c < 127 ? c : '.');
+        }
+        putchar('\n');
+    }
+}
+
+static void hex_canonical(const unsigned char *b, size_t len, unsigned long base)
+{
+    size_t i, j;
+    for (i = 0; i < len; i += 16) {
+        printf("%08lx ", base + i);
+        for (j = 0; j < 16; j++) {
+            if (j == 8) putchar(' ');
+            if (i + j < len) printf(" %02x", b[i + j]); else printf("   ");
+        }
+        printf("  |");
+        for (j = 0; j < 16 && i + j < len; j++) {
+            unsigned char c = b[i + j];
+            putchar(c >= 32 && c < 127 ? c : '.');
+        }
+        printf("|\n");
+    }
+    printf("%08lx\n", base + len);
+}
+
+static int t_xxd(int argc, char **argv)
+{
+    int i = 1, plain = 0, cols = 0, group = 2;
+    unsigned long seek = 0, length = (unsigned long)-1;
+    char *buf;
+    size_t len, n;
+    unsigned char *p;
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        else if (!strcmp(a, "-p")) plain = 1;
+        else if (!strcmp(a, "-c") && i + 1 < argc) cols = atoi(argv[++i]);
+        else if (!strcmp(a, "-g") && i + 1 < argc) group = atoi(argv[++i]);
+        else if (!strcmp(a, "-l") && i + 1 < argc) length = strtoul(argv[++i], 0, 0);
+        else if (!strcmp(a, "-s") && i + 1 < argc) seek = strtoul(argv[++i], 0, 0);
+        else if (a[0] == '-' && a[1]) die(1, "unknown option '%s'", a);
+        else break;
+    }
+    if (hex_read(argc, argv, i, &buf, &len) < 0) return 1;
+    if (seek > len) seek = len;
+    p = (unsigned char *)buf + seek;
+    n = len - seek;
+    if (n > length) n = length;
+    if (plain) {
+        size_t j;
+        for (j = 0; j < n; j++) { printf("%02x", p[j]); if ((j + 1) % 30 == 0) putchar('\n'); }
+        if (n % 30) putchar('\n');
+    } else xxd_dump(p, n, seek, cols, group);
+    free(buf);
+    return finish_stdout() ? 1 : 0;
+}
+
+static int t_hexdump(int argc, char **argv)
+{
+    int i = 1, canon = prog[0] == 'h' && prog[1] == 'd' && !prog[2];
+    unsigned long seek = 0, length = (unsigned long)-1;
+    char *buf;
+    size_t len, n;
+    unsigned char *p;
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        else if (!strcmp(a, "-C")) canon = 1;
+        else if (!strcmp(a, "-v")) ;
+        else if (!strcmp(a, "-n") && i + 1 < argc) length = strtoul(argv[++i], 0, 0);
+        else if (!strcmp(a, "-s") && i + 1 < argc) seek = strtoul(argv[++i], 0, 0);
+        else if (a[0] == '-' && a[1]) die(1, "unknown option '%s'", a);
+        else break;
+    }
+    if (hex_read(argc, argv, i, &buf, &len) < 0) return 1;
+    if (seek > len) seek = len;
+    p = (unsigned char *)buf + seek;
+    n = len - seek;
+    if (n > length) n = length;
+    if (canon) hex_canonical(p, n, seek);
+    else {
+        size_t j, k;
+        for (j = 0; j < n; j += 16) {
+            printf("%07lx", seek + j);
+            for (k = 0; k < 16 && j + k < n; k += 2)
+                printf(" %04x", (unsigned)(p[j + k] | (j + k + 1 < n ? p[j + k + 1] << 8 : 0)));
+            putchar('\n');
+        }
+        printf("%07lx\n", seek + n);
+    }
+    free(buf);
+    return finish_stdout() ? 1 : 0;
+}
+
+/* ---- watch uuencode uudecode ---- */
+
+static int t_watch(int argc, char **argv)
+{
+    int i = 1, notitle = 0, k;
+    double interval = 2.0;
+    char cmd[4096];
+    size_t o = 0;
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        else if (!strcmp(a, "-n") && i + 1 < argc) interval = atof(argv[++i]);
+        else if (!strncmp(a, "-n", 2) && a[2]) interval = atof(a + 2);
+        else if (!strcmp(a, "-t")) notitle = 1;
+        else if (a[0] == '-' && a[1] && strcmp(a, "-x")) ;
+        else break;
+    }
+    if (i >= argc) { say("missing command"); usage_error(); }
+    cmd[0] = 0;
+    for (k = i; k < argc && o < sizeof cmd - 1; k++) {
+        int w = snprintf(cmd + o, sizeof cmd - o, "%s%s", k > i ? " " : "", argv[k]);
+        if (w > 0) o += w;
+    }
+    for (;;) {
+        struct timespec ts;
+        printf("\033[H\033[2J");
+        if (!notitle) printf("Every %.1fs: %s\n\n", interval, cmd);
+        fflush(stdout);
+        system(cmd);
+        ts.tv_sec = (long)interval;
+        ts.tv_nsec = (long)((interval - (double)ts.tv_sec) * 1e9);
+        if (!ts.tv_sec && !ts.tv_nsec) ts.tv_nsec = 100000000;
+        nanosleep(&ts, 0);
+    }
+    return 0;
+}
+
+#define UU_ENC(c) ((char)(((c) & 077) ? (((c) & 077) + ' ') : '`'))
+#define UU_DEC(c) (((c) - ' ') & 077)
+static const char rf_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int b64val(int c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int t_uuencode(int argc, char **argv)
+{
+    int i = 1, b64 = 0, infd = 0;
+    const char *name;
+    char *in;
+    size_t len, p;
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        else if (!strcmp(a, "-m")) b64 = 1;
+        else if (a[0] == '-' && a[1]) ;
+        else break;
+    }
+    if (i >= argc) { say("missing name"); usage_error(); }
+    if (argc - i >= 2) {
+        if ((infd = open(argv[i], O_RDONLY)) < 0) die(1, "%s: %s", argv[i], strerror(errno));
+        name = argv[i + 1];
+    } else name = argv[i];
+    if (read_all(infd, &in, &len) < 0) die(1, "read error");
+    if (infd) close(infd);
+    if (b64) {
+        printf("begin-base64 644 %s\n", name);
+        for (p = 0; p < len; p += 3) {
+            unsigned b0 = (unsigned char)in[p], b1 = p + 1 < len ? (unsigned char)in[p + 1] : 0, b2 = p + 2 < len ? (unsigned char)in[p + 2] : 0;
+            putchar(rf_b64[b0 >> 2]);
+            putchar(rf_b64[((b0 & 3) << 4) | (b1 >> 4)]);
+            putchar(p + 1 < len ? rf_b64[((b1 & 15) << 2) | (b2 >> 6)] : '=');
+            putchar(p + 2 < len ? rf_b64[b2 & 63] : '=');
+            if ((p + 3) % 57 == 0) putchar('\n');
+        }
+        if (len % 57) putchar('\n');
+        printf("====\n");
+    } else {
+        printf("begin 644 %s\n", name);
+        for (p = 0; p < len; p += 45) {
+            size_t ll = len - p, q;
+            if (ll > 45) ll = 45;
+            putchar(UU_ENC((int)ll));
+            for (q = 0; q < ll; q += 3) {
+                unsigned b0 = (unsigned char)in[p + q], b1 = q + 1 < ll ? (unsigned char)in[p + q + 1] : 0, b2 = q + 2 < ll ? (unsigned char)in[p + q + 2] : 0;
+                putchar(UU_ENC(b0 >> 2));
+                putchar(UU_ENC((b0 << 4) | (b1 >> 4)));
+                putchar(UU_ENC((b1 << 2) | (b2 >> 6)));
+                putchar(UU_ENC(b2));
+            }
+            putchar('\n');
+        }
+        putchar(UU_ENC(0));
+        putchar('\n');
+        printf("end\n");
+    }
+    free(in);
+    return finish_stdout() ? 1 : 0;
+}
+
+static int t_uudecode(int argc, char **argv)
+{
+    int i = 1, infd = 0, outfd = -1, b64 = 0;
+    const char *out = NULL, *name = NULL;
+    char *in, line[320];
+    size_t len, off = 0;
+    for (; i < argc; i++) {
+        char *a = argv[i];
+        if (!strcmp(a, "--help")) { print_usage(); return 0; }
+        else if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
+        else if (a[0] == '-' && a[1]) ;
+        else break;
+    }
+    if (i < argc && (infd = open(argv[i], O_RDONLY)) < 0) die(1, "%s: %s", argv[i], strerror(errno));
+    if (read_all(infd, &in, &len) < 0) die(1, "read error");
+    if (infd) close(infd);
+    while (off < len) {
+        char *nl = memchr(in + off, '\n', len - off), *target;
+        size_t full = nl ? (size_t)(nl - (in + off)) : len - off, cl = full < sizeof line - 1 ? full : sizeof line - 1;
+        memcpy(line, in + off, cl);
+        line[cl] = 0;
+        off += full + (nl ? 1 : 0);
+        if (outfd < 0) {                       /* still looking for the begin line */
+            char *sp;
+            if (!strncmp(line, "begin-base64 ", 13)) { b64 = 1; sp = strchr(line + 13, ' '); name = sp ? sp + 1 : line + 13; }
+            else if (!strncmp(line, "begin ", 6)) { b64 = 0; sp = strchr(line + 6, ' '); name = sp ? sp + 1 : line + 6; }
+            else continue;
+            target = (char *)(out ? out : name);
+            if (!strcmp(target, "-") || !strcmp(target, "/dev/stdout")) outfd = 1;
+            else if ((outfd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) die(1, "%s: %s", target, strerror(errno));
+            continue;
+        }
+        if (b64) {
+            int acc = 0, nb = 0;
+            char *s;
+            if (!strncmp(line, "====", 4)) break;
+            for (s = line; *s; s++) {
+                int v;
+                if (*s == '=') break;
+                if ((v = b64val((unsigned char)*s)) < 0) continue;
+                acc = (acc << 6) | v;
+                if ((nb += 6) >= 8) { unsigned char o8 = (acc >> (nb -= 8)) & 0xff; if (write(outfd, &o8, 1) < 0) break; }
+            }
+        } else {
+            int ln, produced = 0;
+            char *s = line + 1;
+            if (!strcmp(line, "end")) break;
+            if (!line[0]) continue;
+            ln = UU_DEC(line[0]);
+            while (produced < ln && s[0] && s[1] && s[2] && s[3]) {
+                int c0 = UU_DEC(s[0]), c1 = UU_DEC(s[1]), c2 = UU_DEC(s[2]), c3 = UU_DEC(s[3]);
+                unsigned char o0 = (c0 << 2) | (c1 >> 4), o1 = (c1 << 4) | (c2 >> 2), o2 = (c2 << 6) | c3;
+                if (produced++ < ln) write(outfd, &o0, 1);
+                if (produced++ < ln) write(outfd, &o1, 1);
+                if (produced++ < ln) write(outfd, &o2, 1);
+                s += 4;
+            }
+        }
+    }
+    free(in);
+    if (outfd < 0) die(1, "no begin line found");
+    if (outfd > 1) close(outfd);
+    return 0;
+}
+
 /* ---- the table and main ---- */
 
 struct applet { const char *name; int (*fn)(int, char **); const char *usage; const char *about; };
@@ -12526,13 +13561,16 @@ static const struct applet applets[] = {
     { "chmod", t_chmod, "[OPTION]... MODE[,MODE]... FILE...", "Change the mode of each FILE to MODE." },
     { "chown", t_chown, "[OPTION]... [OWNER][:[GROUP]] FILE...", "Change the owner and/or group of each FILE." },
     { "chroot", t_chroot, "[OPTION] NEWROOT [COMMAND [ARG]...]", "Run COMMAND with root directory set to NEWROOT." },
+    { "chvt", t_chvt, "N", "Switch to virtual terminal N." },
     { "cksum", t_cksum, "[OPTION]... [FILE]...", "Print CRC checksum and byte counts of each FILE." },
+    { "cttyhack", t_cttyhack, "PROGRAM [ARG]...", "Give PROGRAM a controlling terminal, then run it." },
     { "clear", t_clear, "", "Clear the terminal screen." },
     { "comm", t_comm, "[OPTION]... FILE1 FILE2", "Compare sorted files FILE1 and FILE2 line by line." },
     { "cp", t_cp, "[OPTION]... SOURCE... DEST", "Copy SOURCE to DEST, or several SOURCEs to a DIRECTORY." },
     { "cut", t_cut, "OPTION... [FILE]...", "Print selected parts of lines from each FILE." },
     { "date", t_date, "[OPTION]... [+FORMAT]", "Print the system date and time." },
     { "dd", t_dd, "[OPERAND]...", "Copy a file, converting and formatting according to the operands." },
+    { "deallocvt", t_deallocvt, "[N]...", "Free unused virtual terminals, or the given ones." },
     { "df", t_df, "[OPTION]... [FILE]...", "Show information about the file system on which each FILE resides." },
     { "shred", t_shred, "[OPTION]... FILE...", "Overwrite a file repeatedly to hide its contents, and optionally delete it." },
     { "csplit", t_csplit, "[OPTION]... FILE PATTERN...", "Split FILE into context-determined pieces." },
@@ -12545,8 +13583,10 @@ static const struct applet applets[] = {
     { "diff", t_diff, "[OPTION]... FILES", "Compare FILES line by line." },
     { "dir", t_dir, "[OPTION]... [FILE]...", "List directory contents in columns, with C-style escapes." },
     { "dirname", t_dirname, "[OPTION] NAME...", "Print NAME with its last component removed." },
+    { "dos2unix", t_dos2unix, "[-ud] [FILE]...", "Convert CRLF line endings to LF." },
     { "du", t_du, "[OPTION]... [FILE]...", "Summarize device usage of the set of FILEs, recursively for directories." },
     { "echo", t_echo, "[-neE] [STRING]...", "Print the STRINGs, separated by spaces." },
+    { "eject", t_eject, "[DEVICE]", "Eject removable media." },
     { "egrep", t_grep, "[OPTION]... PATTERNS [FILE]...", "Search for PATTERNS in each FILE." },
     { "env", t_env, "[OPTION]... [-] [NAME=VALUE]... [COMMAND [ARG]...]", "Run COMMAND in a changed environment, or print the environment." },
     { "expand", t_expand, "[OPTION]... [FILE]...", "Convert tabs in each FILE to spaces." },
@@ -12555,47 +13595,64 @@ static const struct applet applets[] = {
     { "false", t_true, "", "Do nothing, unsuccessfully." },
     { "fgrep", t_grep, "[OPTION]... PATTERNS [FILE]...", "Search for PATTERNS in each FILE." },
     { "find", t_find, "[-H] [-L] [-P] [PATH...] [EXPRESSION]", "Search for files in a directory hierarchy." },
+    { "flock", t_flock, "[-sxun] FILE|FD [COMMAND...]", "Hold a lock on FILE while COMMAND runs." },
     { "fold", t_fold, "[OPTION]... [FILE]...", "Wrap each input line to fit in a given width." },
     { "free", t_free, "[-hkmgt]", "Show how much memory and swap is used and free." },
     { "grep", t_grep, "[OPTION]... PATTERNS [FILE]...", "Search for PATTERNS in each FILE." },
     { "groups", t_id, "[OPTION]... [USERNAME]...", "Print the groups a user is in." },
+    { "hd", t_hexdump, "[FILE]", "Dump FILE as hex and ASCII (like hexdump -C)." },
     { "head", t_head, "[OPTION]... [FILE]...", "Print the first 10 lines of each FILE." },
+    { "hexdump", t_hexdump, "[-C] [-n LEN] [-s SKIP] [FILE]", "Dump FILE in hexadecimal." },
     { "hostid", t_hostid, "", "Print the numeric identifier of this machine." },
     { "hostname", t_hostname, "[NAME]", "Print the name of this machine, or set it to NAME." },
     { "id", t_id, "[OPTION]... [USER]", "Print user and group information for the specified USER, or for the current user." },
     { "install", t_install, "[OPTION]... SOURCE... DIRECTORY", "Copy files and set attributes." },
+    { "joey", cmd_joey, "FILE", "Edit FILE." },
     { "join", t_join, "[OPTION]... FILE1 FILE2", "For each pair of input lines with identical join fields, write a line to standard output." },
     { "kill", t_kill, "[-s SIGNAL | -SIGNAL] PID...", "Send a signal to processes, or list the signal names with -l." },
+    { "killall", t_killall, "[-SIGNAL] [-ql] NAME...", "Send a signal to all processes with the given name." },
     { "link", t_link, "FILE1 FILE2", "Make a hard link named FILE2 to FILE1." },
     { "ln", t_ln, "[OPTION]... TARGET [LINK_NAME]", "Make links between files." },
     { "logname", t_logname, "", "Print the name of the user who logged in." },
     { "ls", t_ls, "[OPTION]... [FILE]...", "List information about the FILEs (the current directory by default)." },
     { "b2sum", t_digest, "[OPTION]... [FILE]...", "Print or check BLAKE2b (512-bit) checksums." },
     { "md5sum", t_digest, "[OPTION]... [FILE]...", "Print or check MD5 (128-bit) checksums." },
+    { "mesg", t_mesg, "[y|n]", "Control write access to your terminal." },
     { "mkdir", t_mkdir, "[OPTION]... DIRECTORY...", "Create the DIRECTORY(ies), if they do not already exist." },
     { "mkfifo", t_mkfifo, "[OPTION]... NAME...", "Create named pipes (FIFOs) with the given NAMEs." },
     { "mknod", t_mknod, "[OPTION]... NAME TYPE [MAJOR MINOR]", "Create the special file NAME of the given TYPE." },
     { "mktemp", t_mktemp, "[OPTION]... [TEMPLATE]", "Create a temporary file or directory and print its name." },
+    { "mountpoint", t_mountpoint, "[-q] [-dx] DIR", "Check whether DIR is a mount point." },
     { "mv", t_mv, "[OPTION]... SOURCE... DEST", "Rename SOURCE to DEST, or move SOURCEs to a DIRECTORY." },
     { "nice", t_nice, "[OPTION] [COMMAND [ARG]...]", "Run COMMAND with an adjusted niceness." },
     { "nl", t_nl, "[OPTION]... [FILE]", "Number the lines of FILE." },
     { "nohup", t_nohup, "COMMAND [ARG]...", "Run COMMAND, ignoring hangup signals." },
+    { "nologin", t_nologin, "", "Politely refuse a login." },
     { "nproc", t_nproc, "[OPTION]...", "Print the number of processing units available." },
     { "od", t_od, "[OPTION]... [FILE]...", "Write an unambiguous representation, octal bytes by default, of FILE to standard output." },
     { "paste", t_paste, "[OPTION]... [FILE]...", "Merge lines of files side by side." },
     { "pathchk", t_pathchk, "[OPTION]... NAME...", "Check whether file names are valid or portable." },
+    { "pgrep", t_pgrep, "[-lfxvc] PATTERN", "Print the IDs of processes whose name matches PATTERN." },
+    { "pidof", t_pidof, "[-s] [-o PID] NAME...", "Print the IDs of running processes with the given name." },
+    { "peek", t_peek, "[FILE]...", "Show FILEs a screen at a time." },
     { "pinky", t_pinky, "[OPTION]... [USER]...", "Print brief information about logged-in users." },
+    { "pkill", t_pkill, "[-SIGNAL] [-fxv] PATTERN", "Signal processes whose name matches PATTERN." },
+    { "pmap", t_pmap, "PID...", "Print the memory map of a process." },
     { "printenv", t_printenv, "[OPTION]... [VARIABLE]...", "Print the values of the given environment VARIABLEs, or all of them." },
     { "printf", t_printf, "FORMAT [ARGUMENT]...", "Print ARGUMENT(s) according to FORMAT." },
+    { "ptx", cmd_ptx, "[FILE]", "Make a permuted index." },
     { "pwd", t_pwd, "[OPTION]...", "Print the name of the current working directory." },
+    { "pwdx", t_pwdx, "PID...", "Print the working directory of a process." },
     { "readlink", t_readlink, "[OPTION]... FILE...", "Print the value of a symbolic link, or a file's canonical name." },
     { "realpath", t_realpath, "[OPTION]... FILE...", "Print the resolved absolute file name." },
+    { "reset", t_reset, "", "Reset the terminal to a sane state." },
     { "rev", t_rev, "[FILE]...", "Reverse the characters of each line." },
     { "rm", t_rm, "[OPTION]... [FILE]...", "Remove (unlink) the FILE(s)." },
     { "rmdir", t_rmdir, "[OPTION]... DIRECTORY...", "Remove the DIRECTORY(ies), if they are empty." },
     { "runcon", t_runcon, "CONTEXT COMMAND [ARG]...", "Run COMMAND with a SELinux security context." },
     { "sed", t_sed, "[OPTION]... {script-only-if-no-other-script} [input-file]...", "Edit streams of text, line by line." },
     { "seq", t_seq, "[OPTION]... [FIRST [INCREMENT]] LAST", "Print numbers from FIRST to LAST in steps of INCREMENT." },
+    { "setsid", t_setsid, "[-cw] PROGRAM [ARG]...", "Run PROGRAM in a new session." },
     { "sha1sum", t_digest, "[OPTION]... [FILE]...", "Print or check SHA1 (160-bit) checksums." },
     { "sha224sum", t_digest, "[OPTION]... [FILE]...", "Print or check SHA224 (224-bit) checksums." },
     { "sha256sum", t_digest, "[OPTION]... [FILE]...", "Print or check SHA256 (256-bit) checksums." },
@@ -12625,15 +13682,22 @@ static const struct applet applets[] = {
     { "uname", t_uname, "[OPTION]...", "Print system information." },
     { "unexpand", t_expand, "[OPTION]... [FILE]...", "Convert spaces in each FILE to tabs." },
     { "uniq", t_uniq, "[OPTION]... [INPUT [OUTPUT]]", "Filter adjacent matching lines." },
+    { "unix2dos", t_dos2unix, "[-ud] [FILE]...", "Convert LF line endings to CRLF." },
     { "unlink", t_unlink, "FILE", "Remove FILE with the unlink call." },
     { "uptime", t_uptime, "[OPTION]... [FILE]", "Tell how long the system has been running." },
     { "users", t_users, "[FILE]", "Print the user names of users currently logged in." },
+    { "usleep", t_usleep, "MICROSECONDS", "Sleep for some number of microseconds." },
+    { "uudecode", t_uudecode, "[-o OUTFILE] [FILE]", "Decode a file encoded with uuencode." },
+    { "uuencode", t_uuencode, "[-m] [FILE] NAME", "Encode a file for safe transmission as text." },
+    { "uuidgen", t_uuidgen, "", "Print a new random (version 4) UUID." },
     { "vdir", t_dir, "[OPTION]... [FILE]...", "List directory contents in long format, with C-style escapes." },
+    { "watch", t_watch, "[-n SEC] [-t] COMMAND...", "Run COMMAND repeatedly, showing its output." },
     { "wc", t_wc, "[OPTION]... [FILE]...", "Print newline, word, and byte counts for each FILE." },
     { "which", t_which, "[-a] NAME...", "Show the full path of a command, the way the shell would find it." },
     { "who", t_who, "[OPTION]... [FILE] [am i]", "Print information about users who are currently logged in." },
     { "whoami", t_whoami, "", "Print the user name for the current effective user ID." },
     { "xargs", t_xargs, "[OPTION]... COMMAND [INITIAL-ARGS]...", "Build and execute command lines from standard input." },
+    { "xxd", t_xxd, "[-p] [-c COLS] [-s SEEK] [-l LEN] [FILE]", "Make a hex dump, or plain hex with -p." },
     { "yes", t_yes, "[STRING]...", "Repeatedly output a line with all specified STRING(s), or 'y'." },
 };
 #define NAPPLETS ((int)(sizeof applets / sizeof applets[0]))
