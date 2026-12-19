@@ -2,7 +2,7 @@
  * whichever name it was called by. build.sh makes them in bin/, "rifle --install DIR" anywhere else. */
 #include "c.h"
 
-#define VERSION "0.4"
+#define VERSION "0.4.1"
 
 /* ---- messages ---- */
 
@@ -9752,7 +9752,7 @@ static int t_kill(int argc, char **argv)
  * the pager. the whole file (or stdin) goes into memory, a screenful shows, keys move it:
  * j, down, enter: a line down   k, up: a line up   space, f: a page down   b: a page up
  * g / G: top / bottom   /text: search   n: next match   q: quit
- * when stdout isn't a terminal it's just cat */
+ * colour codes and man's overstrike are taken out. when stdout isn't a terminal it's just cat */
 
 struct pk_row { const char *s; size_t n; };
 static struct pk_row *pk_row;
@@ -9777,6 +9777,28 @@ static void pk_wrap(const char *b, size_t len)
         if (i < len && b[i] == '\n') { i++; if (i == len) break; }
         if (i >= len) break;
     }
+}
+
+/* what git and man send a pager, made plain: colour and other escape codes go (ESC [ ... letter, ESC ] ... BEL),
+ * and man's overstrike, "x BS x" for bold and "_ BS x" for underline, is just x. done in place, the text only shrinks */
+static size_t pk_clean(char *b, size_t len)
+{
+    size_t i = 0, o = 0;
+    while (i < len) {
+        unsigned char c = b[i];
+        if (c == 27 && i + 1 < len && b[i + 1] == '[') {          /* CSI: parameters, then one final letter */
+            for (i += 2; i < len && ((unsigned char)b[i] < 0x40 || (unsigned char)b[i] > 0x7e); i++) {}
+            i++;
+        } else if (c == 27 && i + 1 < len && b[i + 1] == ']') {   /* OSC, like git's links: up to BEL or ESC \ */
+            for (i += 2; i < len && b[i] != 7 && !(b[i] == 27 && i + 1 < len && b[i + 1] == '\\'); i++) {}
+            i += i < len && b[i] == 27 ? 2 : 1;
+        } else if (c == 27) i += 2;                                /* any other ESC and its one character */
+        else if (c == 8 && o) {                                    /* overstrike: drop the character before */
+            do o--; while (o && ((unsigned char)b[o] & 0xC0) == 0x80);
+            i++;
+        } else b[o++] = b[i++];
+    }
+    return o;
 }
 
 static int pk_size(int tty)
@@ -9817,6 +9839,7 @@ static int t_peek(int argc, char **argv)
         name = ops[0];
     }
     if (!isatty(1)) { fwrite(all, 1, alen, stdout); return finish_stdout(); }
+    alen = pk_clean(all, alen);
     if ((tty = open("/dev/tty", O_RDONLY)) < 0) die(1, "/dev/tty: %s", strerror(errno));
     tcgetattr(tty, &orig); raw = orig;
     raw.c_lflag &= ~(ECHO | ICANON);

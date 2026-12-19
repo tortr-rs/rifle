@@ -27,7 +27,7 @@ mkfifo mknod mktemp mv nice nl nohup nproc od paste printenv printf pwd readlink
 sha1sum sha224sum sha256sum sha384sum sha512sum shuf sleep sort split stat sum sync tac tail tee test
 timeout touch tr true truncate tsort tty uname unexpand uniq unlink wc whoami yes
 
-Also: joey, the editor (^S save, ^X exit), and peek, the pager (j/k, space/b, g/G, / search, q).
+Also: joey, the editor (^S save, ^X exit), and peek, the pager (j/k, space/b, g/G, / search, q), which takes out the colour codes and the overstrike git and man send it.
 
 Not here yet: w (not coreutils anyway). ptx is a first version: one line at a time, not GNU's layout yet.
 factor stops at 64 bits.
