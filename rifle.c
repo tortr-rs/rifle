@@ -2,7 +2,7 @@
  * whichever name it was called by. build.sh makes them in bin/, "rifle --install DIR" anywhere else. */
 #include "c.h"
 
-#define VERSION "0.3"
+#define VERSION "0.4"
 
 /* ---- messages ---- */
 
