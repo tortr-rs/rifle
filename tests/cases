@@ -2081,3 +2081,4 @@ $X sh -c 'x=1 fi' 2>/dev/null; echo $?
 $X sh -c 'true && fi' 2>/dev/null; echo $?
 $X sh -c 'echo [ x ] [a'
 $X sh -c 'for i in 1 2 3; do x=$(echo $i 2>&1 >/dev/null); done; echo "[$x]"'
+printf 'x' > f; chmod +x f; $X install -o $(id -un) -m 4755 f g; ls -l g | cut -c1-10

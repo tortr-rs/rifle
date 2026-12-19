@@ -6548,8 +6548,9 @@ static int t_install(int argc, char **argv)
         }
         unlink(dest);
         if (cp_one(&o, srcs[i], dest, 1)) { bad = 1; free(dest); continue; }
-        if (chmod(dest, mode) < 0) { perr("cannot set permissions of '%s'", dest); bad = 1; }
+        /* the owner first: chown clears setuid and setgid, so the mode comes after it */
         if ((uid != (uid_t)-1 || gid != (gid_t)-1) && chown(dest, uid, gid) < 0) { perr("cannot change ownership of '%s'", dest); bad = 1; }
+        if (chmod(dest, mode) < 0) { perr("cannot set permissions of '%s'", dest); bad = 1; }
         free(dest);
     }
     return finish_stdout() ? 1 : bad;
