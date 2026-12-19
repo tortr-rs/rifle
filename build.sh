@@ -10,3 +10,4 @@ $CC -std=gnu11 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-empty-body
     -o rifle rifle.c
 rm -rf bin && mkdir bin
 ./rifle --install bin
+ln -s "$PWD/rifle" bin/sh   # the shell: not one of the links --install makes

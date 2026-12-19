@@ -1817,3 +1817,267 @@ printf 'a\nb\nc\n' > d1; printf 'a\nx\nc\n' > d2; $X diff -u --label one --label
 printf 'a\nb\nc\n' > d1; printf 'a\nx\nc\n' > d2; $X diff -c --label one --label two d1 d2 | tail -n +3
 printf 'abc' > c1; printf 'abd' > c2; $X cmp -l c1 c2
 printf 'abc' > c1; printf 'abd' > c2; $X cmp c1 c2
+# sh: words, quoting and expansion
+$X sh -c 'echo hello   world'
+$X sh -c 'echo "a  b" '"'"'c  d'"'"' e\ f'
+$X sh -c 'echo "tab:	end" '"'"'$HOME'"'"' "\$HOME" "\\" "a\"b"'
+$X sh -c 'x=1; echo $x ${x} "$x" "${x}"'
+$X sh -c 'echo \a \\ \" \$ "\a"'
+$X sh -c 'echo ""; echo "" "" | od -c | head -2'
+$X sh -c 'set -- "" ""; echo $#'
+$X sh -c 'x=; set -- $x "$x" $x; echo $#'
+printf '%s\n' 'echo a\' 'b' > s; $X sh s
+printf '%s\n' 'echo "line1' 'line2"' > s; $X sh s
+$X sh -c 'echo $((1+2)) $((7/2)) $((7%3)) $((2*3+4)) $(( (2+3)*4 ))'
+$X sh -c 'echo $((1<2)) $((2<1)) $((1==1)) $((3!=3)) $((1&&0)) $((1||0)) $((!0)) $((~0))'
+$X sh -c 'echo $((0x1f)) $((010)) $((2#101)) $((-5/2)) $((1<<4)) $((256>>2)) $((5&3)) $((5|3)) $((5^3))'
+$X sh -c 'x=3; echo $((x+=2)) $x $((x++)) $x $((++x)) $((x--)) $x'
+$X sh -c 'echo $((1?2:3)) $((0?2:3)) $((x=4, x*2))'
+$X sh -c 'a=5 b=a; echo $((b+1))'
+$X sh -c 'echo $((1/0))'; echo after
+$X sh -c 'x=10; y=3; echo $(( x * y - x / y ))'
+$X sh -c 'x=/usr/lib/libz.so.1; echo ${x#*/} ${x##*/} ${x%.*} ${x%%.*}'
+$X sh -c 'x=aaa; echo ${x#a} ${x##a} ${x%a} ${x#*} ${x##*}x'
+$X sh -c 'x=hello; echo ${#x} ${#nothing} ${#}'
+$X sh -c 'echo ${u:-default} ${u-dash} ${e:-colon}; e=; echo "[${e-dash}]" "[${e:-colon}]"'
+$X sh -c 'echo ${u:=assigned}; echo $u; e=; echo ${e=x}; echo "[$e]"; echo ${e:=y}; echo $e'
+$X sh -c 'x=set; echo ${x:+alt} ${u:+alt} "[${u+alt}]"; e=; echo "[${e:+alt}]" "[${e+alt}]"'
+$X sh -c 'echo ${u?gone}'; echo status
+$X sh -c 'echo ${u:?}'
+$X sh -c 'x=a.b.c; echo "${x%.*}" "${x#"a."}" ${x%"${x#*.}"}'
+$X sh -c 'p=/a/b; echo "${p:-$HOME}" ${q:-"two words"} "${q:-$p/x}"'
+$X sh -c 'set -- "a b" c; x="${1:-z}"; echo "$x"'
+$X sh -c 'echo ~ | grep -c /'
+$X sh -c 'HOME=/h; echo ~ ~/x "~" ~root/x | sed "s|/root|R|"'
+$X sh -c 'HOME=/h; x=~/a:~/b; echo $x'
+$X sh -c 'echo $(echo a)$(echo b) "$(echo "q u")" $(printf "x\n\n\n")y'
+$X sh -c 'echo `echo back` "`echo \"in dq\"`" `echo \`echo nested\``'
+$X sh -c 'echo $(echo $(echo $(echo deep)))'
+$X sh -c 'x=$(false); echo $?; y=$(exit 7); echo $?'
+$X sh -c 'echo "$(case a in a) echo paren;; esac)"'
+printf '%s\n' 'echo $(cat <<EOF' 'heredoc in subst' 'EOF' ')' > s; $X sh s
+$X sh -c 'echo $(( $(echo 6) * 7 ))'
+$X sh -c 'echo "$$" | grep -c "^[0-9]*$"'
+$X sh -c 'sh_x() { echo "$0"; }; sh_x' name
+$X sh -c 'echo "$0" "$1" "$2" "$#"' zero one two
+$X sh -c 'set -eu; case $- in *e*u*|*u*e*) echo flags;; esac'
+$X sh -c 'echo "${10}" "$10"' 0 1 2 3 4 5 6 7 8 9 ten
+# sh: field splitting and globbing
+$X sh -c 'x="a b  c"; set -- $x; echo $#'
+$X sh -c 'x="a:b::c"; IFS=:; set -- $x; echo $# "$3"'
+$X sh -c 'x=" a b "; set -- $x; echo $#; IFS=; set -- $x; echo $#'
+$X sh -c 'IFS=" :"; x=" a : b :c "; for i in $x; do echo "[$i]"; done'
+$X sh -c 'IFS=:; x=":a:"; set -- $x; echo $#'
+$X sh -c 'set -- "a b" "c d"; for i in $@; do echo "[$i]"; done; for i in "$@"; do echo "<$i>"; done'
+$X sh -c 'set -- a b c; IFS=-; echo "$*"; IFS=; echo "$*"; unset IFS; echo "$*"'
+$X sh -c 'set --; for i in "$@"; do echo never; done; echo "[$@]" "[$*]"; set -- "$@" x; echo $#'
+$X sh -c 'set -- a ""; set -- "$@"; echo $#'
+$X sh -c 'x="*"; echo "$x"; echo '"'"'*'"'"''
+touch a1 a2 b1 .hid; $X sh -c 'echo a*; echo *1; echo a?; echo [ab]2; echo [!a]1; echo z*; echo "a*"; echo a\*'
+touch a1 a2 b1 .hid; $X sh -c 'echo .h*; echo *; x="a*"; echo $x; set -f; echo $x a*'
+mkdir -p d/e; touch d/f d/e/g; $X sh -c 'echo d/*; echo */*; echo d/*/g'
+touch 'sp ace'; $X sh -c 'for f in sp*; do echo "[$f]"; done'
+# sh: pipelines, lists and grouping
+$X sh -c 'echo one | tr a-z A-Z | rev'
+$X sh -c 'printf "c\nb\na\n" | sort | head -n 2'
+$X sh -c 'false | true; echo $?; true | false; echo $?'
+$X sh -c 'set -o pipefail; false | true; echo $?'
+$X sh -c '! true; echo $?; ! false; echo $?'
+$X sh -c 'true && echo and; false && echo no; false || echo or; true || echo no'
+$X sh -c 'false || false && echo x; echo $?'
+$X sh -c 'echo a; echo b; echo c'
+$X sh -c '{ echo in; echo group; } | wc -l'
+$X sh -c 'x=out; (x=in; echo $x); echo $x'
+$X sh -c '(exit 3); echo $?; { false; }; echo $?'
+$X sh -c 'cd /; (cd /usr; pwd); pwd'
+$X sh -c 'echo bg & wait; echo done'
+$X sh -c 'sleep 0 & p=$!; wait $p; echo $?; (exit 5) & wait $!; echo $?'
+$X sh -c 'echo a | { read x; echo "got $x"; }'
+$X sh -c 'echo x | read v; echo "[$v]"'
+# sh: redirections
+$X sh -c 'echo hi > f; cat f; echo more >> f; cat f'
+$X sh -c 'echo err >&2' 2>&1
+$X sh -c 'echo out; echo err >&2' 2>/dev/null
+$X sh -c 'ls /nonexistent 2>/dev/null; echo $?'
+$X sh -c '{ echo o; echo e >&2; } > f 2>&1; sort f'
+$X sh -c 'echo x 2>&1 >/dev/null'
+$X sh -c 'cat < /etc/hostname > f; cmp -s f /etc/hostname && echo same'
+$X sh -c 'echo data > f; while read l; do echo "[$l]"; done < f'
+$X sh -c 'exec 3> f; echo three >&3; exec 3>&-; cat f'
+$X sh -c 'exec 4< /etc/hostname; read l <&4; [ -n "$l" ] && echo read4'
+$X sh -c 'echo a > f; echo b 1>> f; cat < f'
+$X sh -c 'echo x > f; set -C; echo y > f; echo $?; echo z >| f; cat f'
+$X sh -c 'echo rw 1<> f; cat f'
+$X sh -c 'echo closed >&-; echo $?'
+printf '%s\n' 'cat <<EOF' 'a $((1+1)) $(echo c)' '  indented \$x \\ end' 'EOF' > s; $X sh s
+printf '%s\n' 'cat <<-EOF' '		tabs gone' '	EOF' > s; $X sh s
+printf '%s\n' 'x=1; cat <<"EOF"' '$x `y` \n' 'EOF' > s; $X sh s
+printf '%s\n' 'cat <<A; cat <<B' 'first' 'A' 'second' 'B' > s; $X sh s
+printf '%s\n' 'cat <<EOF | tr a-z A-Z' 'piped' 'EOF' > s; $X sh s
+printf '%s\n' 'f() { cat; }; f <<EOF' 'to func' 'EOF' > s; $X sh s
+printf '%s\n' 'while read a b; do echo "$b-$a"; done <<EOF' '1 one' '2 two' 'EOF' > s; $X sh s
+$X sh -c 'echo nofile > /nonexistent/x; echo $?'
+$X sh -c '< /dev/null; echo ok'
+$X sh -c '> f; ls f'
+# sh: control flow
+$X sh -c 'if true; then echo t; fi; if false; then echo f; else echo e; fi'
+$X sh -c 'x=2; if [ $x = 1 ]; then echo 1; elif [ $x = 2 ]; then echo 2; else echo 3; fi'
+$X sh -c 'if false; then :; fi; echo $?'
+$X sh -c 'for i in 1 2 3; do echo $i; done'
+$X sh -c 'for i; do echo $i; done' x a b
+$X sh -c 'set -- p q; for i do echo $i; done'
+$X sh -c 'for i in; do echo never; done; echo $?'
+$X sh -c 'i=0; while [ $i -lt 5 ]; do i=$((i+1)); [ $i = 2 ] && continue; [ $i = 4 ] && break; echo $i; done'
+$X sh -c 'i=0; until [ $i -ge 3 ]; do echo $i; i=$((i+1)); done'
+$X sh -c 'for a in 1 2; do for b in x y; do [ $b = y ] && continue 2; echo $a$b; done; done'
+$X sh -c 'for a in 1 2; do for b in x y; do echo $a$b; break 2; done; done; echo end'
+$X sh -c 'while false; do :; done; echo $?'
+$X sh -c 'case foo in f*) echo star;; esac; case foo in bar|foo) echo alt;; esac'
+$X sh -c 'case x in [a-z]) echo class;; esac; case "*" in "*") echo quoted;; esac; case abc in *b*) echo mid;; esac'
+$X sh -c 'case z in a) echo a;; *) echo default;; esac; case q in (q) echo paren;; esac'
+$X sh -c 'x=hello; case $x in h?llo) echo q;; esac; case "" in "") echo empty;; esac'
+$X sh -c 'p="*.c"; case main.c in $p) echo pat;; esac; case main.c in "$p") echo lit;; *) echo no;; esac'
+$X sh -c 'case a in a) ;; esac; echo $?'
+printf '%s\n' 'case a in' '  a)' '    echo multi' '    ;;' '  b) echo b' 'esac' > s; $X sh s
+$X sh -c 'case b in a) echo a;& b) echo b;& c) echo c;; d) echo d;; esac'
+$X sh -c 'f() { return 4; }; f; echo $?'
+$X sh -c 'f() { echo $1; shift; echo $#; }; f a b c; echo $#' z
+$X sh -c 'f() { x=inner; }; x=outer; f; echo $x'
+$X sh -c 'f() { local x=loc; echo $x; }; x=glob; f; echo $x'
+$X sh -c 'f() { local x; x=2; g; }; g() { echo $x; }; x=1; f; echo $x'
+$X sh -c 'f() { for i in 1 2 3; do [ $i = 2 ] && return $i; done; }; f; echo $?'
+$X sh -c 'f() { echo "$@"; }; f "a b" c; f'
+$X sh -c 'fact() { if [ $1 -le 1 ]; then echo 1; else echo $(( $1 * $(fact $(($1-1))) )); fi; }; fact 6'
+$X sh -c 'f() ( echo subshell body; exit 2 ); f; echo $?'
+$X sh -c 'f() { echo redirected; } > f; f; cat f'
+$X sh -c 'X=1 f() { :; }' 2>/dev/null; echo $?
+$X sh -c 'f() { echo "$FOO"; }; FOO=temp f'
+# sh: builtins
+$X sh -c 'cd /usr/bin; pwd; cd ..; pwd; cd -; cd; [ "$PWD" = "$HOME" ] && echo home'
+$X sh -c 'cd /nonexistent; echo $?' 2>/dev/null
+$X sh -c 'mkdir -p d/s; cd d/s; cd ../..; [ -d d ] && echo back'
+$X sh -c 'export A=1; sh -c "echo \$A"; B=2; sh -c "echo [\$B]"'
+$X sh -c 'C=3 sh -c "echo \$C"; echo "[$C]"'
+$X sh -c 'export -p | grep -c "^export HOME="'
+$X sh -c 'x=1; unset x; echo "[${x-unset}]"; f() { :; }; unset -f f; type f >/dev/null 2>&1; echo $?'
+$X sh -c 'readonly r=1; r=2; echo no' 2>/dev/null; echo $?
+$X sh -c 'readonly r=1; readonly | grep -c "r=" '
+$X sh -c 'set -- a b c; shift; echo "$@"; shift 2; echo $#'
+$X sh -c 'shift 3; echo after' 2>/dev/null; echo $?
+$X sh -c 'set -e; true; false; echo never'; echo $?
+$X sh -c 'set -e; false || true; ! true; if false; then :; fi; echo survived'
+$X sh -c 'set -e; f() { false; echo no; }; f || echo caught'
+$X sh -c 'set -e; (false); echo no'; echo $?
+$X sh -c 'set -e; x=$(false); echo no'; echo $?
+$X sh -c 'set -u; echo $nope' 2>/dev/null; echo $?
+$X sh -c 'set -u; echo ${nope:-ok} "$@" $#'
+$X sh -c 'set -x; echo traced; x=1' 2>&1
+$X sh -c 'set -x; echo "a b" '"'"'c'"'"'' 2>&1
+$X sh -c 'set -- x y; set -e; echo $1 $2; set +e; set -o | grep -c errexit'
+$X sh -c 'set -o errexit; set +o | grep "o errexit"'
+$X sh -c 'exit 3'; echo $?
+$X sh -c 'exit'; echo $?
+$X sh -c 'false; exit'; echo $?
+$X sh -c 'exit 300'; echo $?
+$X sh -c 'eval "echo evaled; x=5"; echo $x'
+$X sh -c 'cmd="echo a | tr a b"; eval $cmd'
+$X sh -c 'eval "for i in 1 2; do echo \$i; done"'
+$X sh -c 'exec echo replaced; echo never'
+$X sh -c 'echo "echo sourced \$1; y=2" > f; . ./f arg; echo $y'
+$X sh -c 'echo "return 5; echo no" > f; . ./f; echo $?'
+$X sh -c 'echo "x=dotted" > f; PATH=.:$PATH; . f; echo $x'
+$X sh -c 'test 1 -eq 1 && echo eq; [ a = b ] || echo ne; [ -d / ] && echo dir; test -z "" && echo z'
+$X sh -c '[ 2 -gt 1 -a 3 -lt 4 ] && echo both; [ ! -e /nope ] && echo not'
+$X sh -c 'true; echo $?; false; echo $?; :; echo $?'
+$X sh -c 'echo -n no-newline; echo; echo -e "a\tb"; echo -- x'
+$X sh -c 'printf "%s=%d\n" a 1 b 2; printf "%5s|%-5s|\n" r l; printf "%x %o %c\n" 255 8 A'
+$X sh -c 'printf "%s\n" "$@"' x "a b" c
+$X sh -c 'echo "a b c" | { read x y; echo "[$x][$y]"; }'
+$X sh -c 'echo "a b c" | { read x y z w; echo "[$x][$y][$z][$w]"; }'
+$X sh -c 'echo "  lead  trail  " | { read x; echo "[$x]"; }'
+$X sh -c 'echo "  keep  " | { IFS= read -r x; echo "[$x]"; }'
+$X sh -c 'printf "a\\\\b\\\n c\n" | { read x; echo "[$x]"; }'
+$X sh -c 'printf "a\\\\b\n" | { read -r x; echo "[$x]"; }'
+$X sh -c 'echo "a:b:c" | { IFS=: read x y; echo "[$x][$y]"; }'
+$X sh -c 'printf "no newline" | { read x; echo $? "[$x]"; }'
+$X sh -c 'echo hi | { read; echo "[$REPLY]"; }'
+$X sh -c 'printf "1\n2\n3\n" | while read n; do echo $((n*n)); done'
+$X sh -c 'trap "echo trapped" EXIT; echo body'
+$X sh -c 'trap "echo bye" EXIT; exit 4'; echo $?
+$X sh -c 'trap "echo caught" USR1; kill -USR1 $$; echo after'
+$X sh -c 'trap "" INT; trap | head -1'
+$X sh -c 'trap "echo x" EXIT; trap - EXIT; echo none'
+$X sh -c 'trap "echo inner" EXIT; (echo sub); echo outer'
+$X sh -c '(trap "echo subtrap" EXIT; echo in); echo out'
+$X sh -c 'umask 022; umask; umask 077; umask; umask -S'
+$X sh -c 'umask 027; umask u=rwx,g=rx,o=; umask'
+$X sh -c 'umask 077; touch f; ls -l f | cut -c1-10'
+$X sh -c 'kill -l 9; kill -l TERM; kill -0 $$ && echo alive'
+$X sh -c 'sleep 5 & kill $!; wait $!; echo $?'
+$X sh -c 'type cd echo if; type ls | grep -c " is /"'
+$X sh -c 'command -v cd; command -v if; command -v sh_nope; echo $?'
+$X sh -c 'command -v ls | grep -c /'
+$X sh -c 'echo() { printf "func\n"; }; echo x; command echo real'
+printf '%s\n' 'alias hi="echo alias"' 'hi there' > s; $X sh s
+$X sh -c 'alias ll="ls -l"; alias ll; unalias ll; alias ll 2>/dev/null; echo $?'
+$X sh -c 'while getopts ab:c o; do echo "$o ${OPTARG-}"; done; shift $((OPTIND-1)); echo "rest $*"' x -a -b val -c file
+$X sh -c 'while getopts :a o; do echo "$o $OPTARG"; done' x -z
+$X sh -c 'while getopts b: o; do echo "$o"; done' x -b 2>/dev/null
+$X sh -c 'getopts ab o -ab; echo $o $OPTIND; getopts ab o -ab; echo $o $OPTIND'
+$X sh -c 'jobs; sleep 1 & jobs | grep -c Running; kill %1 2>/dev/null; wait'
+$X sh -c 'wait; echo $?'
+$X sh -c 'wait 99999; echo $?'
+$X sh -c 'hash; times | wc -l'
+$X sh -c 'ulimit -n | grep -c "^[0-9]*$"'
+$X sh -c 'pwd -P | grep -c /'
+$X sh -c 'x=5; let() { echo f; }; echo $((x)); unset x; echo $((x+1))'
+# sh: commands and errors
+$X sh -c 'sh_nothing_here_x; echo $?' 2>/dev/null
+$X sh -c '/nonexistent/cmd; echo $?' 2>/dev/null
+$X sh -c 'touch f; chmod -x f; ./f; echo $?' 2>/dev/null
+$X sh -c 'printf "echo from script \$1\n" > s; chmod +x s; ./s arg'
+$X sh -c 'printf "#!/bin/sh\necho shebang\n" > s; chmod +x s; ./s'
+$X sh -c 'printf "echo run as file \$0 \$#\n" > s; sh s a b' | sed 's|.*/||'
+printf 'echo line1\nexit 2\necho no\n' > s; $X sh s; echo $?
+printf 'echo stdin script\nread x\necho "[$x]"\nfeed\n' | $X sh
+printf 'echo a; echo b\n' | $X sh -s
+printf 'if true\nthen\n  echo multi-line\nfi\n' | $X sh
+$X sh -c 'echo unterminated "' 2>/dev/null; echo $?
+$X sh -c 'if then fi' 2>/dev/null; echo $?
+$X sh -c 'echo before; fi' 2>/dev/null; echo $?
+$X sh -c 'for in; do' 2>/dev/null; echo $?
+printf 'echo ok\n(\n' > s; $X sh -n s 2>/dev/null; echo $?
+printf 'echo ok\nif true; then echo y; fi\n' > s; $X sh -n s; echo $?
+$X sh -c 'x=1 y=2; echo $x $y; x=a y=$x; echo $y'
+$X sh -c 'A=1; A=2 B=$A sh -c "echo \$B"'
+$X sh -c 'x=$(echo "multi word"); echo "$x"; y="$x"; echo $y'
+$X sh -c 'a="b c"; export a; sh -c "echo \"\$a\""'
+$X sh -c 'export x=$(echo "s p"); echo "$x"'
+$X sh -c 'IFS=:; set -- a:b; echo $1; f() { local IFS=" "; set -- $*; echo $#; }; f 1 2'
+$X sh -c ': ${N:=7}; echo $N'
+$X sh -c 'echo $(( 1 + ${#HOME} - ${#HOME} ))'
+$X sh -c 'i=0; while :; do i=$((i+1)); [ $i -ge 1000 ] && break; done; echo $i'
+$X sh -c 'n=0; for i in $(seq 1 200); do n=$((n+i)); done; echo $n'
+$X sh -c 's=""; for w in a b c d; do s="$s$w"; done; echo $s'
+$X sh -c 'f() { echo "$1"; [ "$1" -gt 0 ] && f $(($1-1)); }; f 3'
+$X sh -c 'ls -d / /usr | wc -l; cat /dev/null; echo $?'
+$X sh -c 'x=$(ls / | grep -c usr); echo $x'
+$X sh -c 'basename /a/b/c.txt .txt; dirname /a/b/c; seq 3 | paste -sd,'
+$X sh -c 'echo "${HOME%/}" | grep -c ^/'
+$X sh -c 'v="a b"; [ "$v" = "a b" ] && echo quoted-test'
+$X sh -c 'echo $(( $(printf 3) + $(printf 4) ))'
+$X sh -c 'echo $((10 > 9 ? 100 : 200))'
+$X sh -c 'echo "x$(true)y" "[$(echo)]"'
+$X sh -c 'echo `echo a` "`echo b`"'
+printf '%s\n' 'cat << E1; cat << E2' 'one' 'E1' 'two' 'E2' > s; $X sh s
+printf '%s\n' 'f() { cat <<EOF' '$1 in heredoc' 'EOF' '}; f arg' > s; $X sh s
+$X sh -c 'echo ${PWD:+set} ${UNSET_X:+set}'
+$X sh -c 'printf "%s\n" a b | sort -r'
+printf 'g() { y=$(echo a 2>/dev/null); }\n' > s; $X sh -c 'i=0; while [ $i -lt 300 ]; do . ./s; g; i=$((i+1)); done; echo $y $i'
+$X sh -c 'f() { eval "f() { echo new; }"; echo old; }; f; f'
+$X sh -c 'i=0; while [ $i -lt 3 ]; do eval "h$i() { echo fn$i; }"; i=$((i+1)); done; h0; h2'
+$X sh -c 'f() { unset -f f; echo still running; }; f; f 2>/dev/null; echo $?'
+$X sh -c 'x=1 fi' 2>/dev/null; echo $?
+$X sh -c 'true && fi' 2>/dev/null; echo $?
+$X sh -c 'echo [ x ] [a'
+$X sh -c 'for i in 1 2 3; do x=$(echo $i 2>&1 >/dev/null); done; echo "[$x]"'

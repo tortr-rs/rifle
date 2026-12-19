@@ -32,4 +32,25 @@ Also: joey, the editor (^S save, ^X exit), and peek, the pager (j/k, space/b, g/
 Not here yet: w (not coreutils anyway). ptx is a first version: one line at a time, not GNU's layout yet.
 factor stops at 64 bits.
 
+sh
+--
+
+rifle has a POSIX shell, `sh`. It is not one of the links `--install` makes, so it does not take over the
+system's `/bin/sh` by itself: `./build.sh` links it as `bin/sh`, and anywhere else it is `rifle sh` or a link
+made by hand (`ln -s rifle sh`, or `-sh` for a login shell).
+
+    sh -c 'command'          sh script [arg]...          sh -s < script          sh -n script (syntax only)
+    sh -i                    interactive: line editing, history (HISTFILE), Tab completion, jobs, fg, bg, Ctrl-Z
+
+It has the POSIX grammar (pipelines, && ||, subshells, { }, if, for, while, until, case with ;; and ;&,
+functions with local), all the expansions (${x:-y} ${x:=y} ${x:+y} ${x:?y} ${#x} ${x#p} ${x##p} ${x%p}
+${x%%p}, $(...), `...`, $((...)) with the C operators), field splitting by IFS, pathnames, here-documents
+and every redirection. The builtins: . : [ alias bg break cd command continue echo eval exec exit export false
+fg getopts hash jobs kill local printf pwd read readonly return set shift test times trap true type ulimit umask
+unalias unset wait, and set -e -u -x -f -C -a -n -v and -o pipefail.
+
+echo, printf, test and [ are rifle's own, run in the shell's process. A command that PATH finds to be rifle
+itself (ls, cat, sort...) runs in the forked child without an exec. The tests compare it against bash as sh;
+it passes OpenRC's own scripts (gendepends.sh gives the same output as under bash) and Chamesle's tools.
+
 attic/ has the first version, 29 tools in assembly.
