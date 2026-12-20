@@ -2,7 +2,7 @@
  * whichever name it was called by. build.sh makes them in bin/, "rifle --install DIR" anywhere else. */
 #include "c.h"
 
-#define VERSION "0.5"
+#define VERSION "0.6"
 
 /* the shell runs echo, printf and test in its own process: exit() in them comes back to it instead */
 static jmp_buf *inproc_jmp;
@@ -13586,6 +13586,4002 @@ static int t_uudecode(int argc, char **argv)
 
 struct applet { const char *name; int (*fn)(int, char **); const char *usage; const char *about; };
 static const struct applet *find_applet(const char *name);
+
+/* ==== make ==== */
+/* make: GNU make's language and behaviour on c.h, one file. explicit, pattern, static pattern and suffix rules,
+ * the built-in rules, recursive and simple variables, target-specific variables, the functions, conditionals,
+ * define, include, -j. links as make and gmake. */
+
+
+static const char *mk_prog = "make";
+static int mk_makelevel;
+
+/* ---- strings ---- */
+
+static void *mk_xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "%s: out of memory\n", mk_prog); exit(2); } return p; }
+static void *mk_xrealloc(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) { fprintf(stderr, "%s: out of memory\n", mk_prog); exit(2); } return p; }
+static char *mk_xstrndup(const char *s, size_t n) { char *d = mk_xmalloc(n + 1); memcpy(d, s, n); d[n] = 0; return d; }
+static char *mk_xstrdup(const char *s) { return mk_xstrndup(s, strlen(s)); }
+
+struct mk_buf { char *s; size_t n, cap; };
+static void mk_b_grow(struct mk_buf *b, size_t more) { if (b->n + more + 1 > b->cap) { b->cap = (b->n + more + 1) * 2 + 64; b->s = mk_xrealloc(b->s, b->cap); } }
+static void mk_b_addn(struct mk_buf *b, const char *s, size_t n) { mk_b_grow(b, n); memcpy(b->s + b->n, s, n); b->n += n; b->s[b->n] = 0; }
+static void mk_b_adds(struct mk_buf *b, const char *s) { mk_b_addn(b, s, strlen(s)); }
+static void mk_b_addc(struct mk_buf *b, int c) { mk_b_grow(b, 1); b->s[b->n++] = (char)c; b->s[b->n] = 0; }
+static char *mk_b_str(struct mk_buf *b) { if (!b->s) { mk_b_grow(b, 0); b->s[0] = 0; } return b->s; }
+static char *mk_b_take(struct mk_buf *b) { char *s = mk_b_str(b); b->s = NULL; b->n = b->cap = 0; return s; }
+
+static int mk_is_space(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'; }
+static const char *mk_skip_ws(const char *s) { while (mk_is_space((unsigned char)*s)) s++; return s; }
+/* the next word of s: *p moves past it; NULL at the end */
+static const char *mk_next_word(const char **p, size_t *len)
+{
+    const char *s = mk_skip_ws(*p), *e;
+    if (!*s) { *p = s; return NULL; }
+    for (e = s; *e && !mk_is_space((unsigned char)*e); e++) ;
+    *len = e - s; *p = e;
+    return s;
+}
+static char *mk_strip(const char *s)
+{
+    const char *e;
+    s = mk_skip_ws(s);
+    e = s + strlen(s);
+    while (e > s && mk_is_space((unsigned char)e[-1])) e--;
+    return mk_xstrndup(s, e - s);
+}
+struct mk_words { char **v; int n; };
+static void mk_w_add(struct mk_words *w, char *s) { w->v = mk_xrealloc(w->v, (w->n + 2) * sizeof *w->v); w->v[w->n++] = s; w->v[w->n] = NULL; }
+static void mk_w_split(struct mk_words *w, const char *s) { size_t l; const char *p = s, *mk_x; while ((mk_x = mk_next_word(&p, &l))) mk_w_add(w, mk_xstrndup(mk_x, l)); }
+static void mk_w_free(struct mk_words *w) { int i; for (i = 0; i < w->n; i++) free(w->v[i]); free(w->v); w->v = NULL; w->n = 0; }
+
+/* ---- messages ---- */
+
+static const char *mk_cur_file;   /* where the text being read or run comes from, for messages */
+static int mk_cur_line;
+static char mk_prefix_buf[64];
+static const char *mk_pfx(void)
+{
+    if (mk_makelevel) snprintf(mk_prefix_buf, sizeof mk_prefix_buf, "%s[%d]", mk_prog, mk_makelevel);
+    else snprintf(mk_prefix_buf, sizeof mk_prefix_buf, "%s", mk_prog);
+    return mk_prefix_buf;
+}
+static void mk_at_exit_dir(void);
+static __attribute__((noreturn)) void mk_fatal_at(const char *file, int line, const char *fmt, ...)
+{
+    va_list ap;
+    fflush(stdout);
+    if (file) fprintf(stderr, "%s:%d: *** ", file, line); else fprintf(stderr, "%s: *** ", mk_pfx());
+    va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
+    fprintf(stderr, ".  Stop.\n");
+    mk_at_exit_dir();
+    exit(2);
+}
+#define mk_fatal(...) mk_fatal_at(mk_cur_file, mk_cur_line, __VA_ARGS__)
+static void mk_warn_at(const char *file, int line, const char *fmt, ...)
+{
+    va_list ap;
+    fflush(stdout);
+    if (file) fprintf(stderr, "%s:%d: ", file, line); else fprintf(stderr, "%s: ", mk_pfx());
+    va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
+    fputc('\n', stderr);
+}
+
+/* ---- variables ---- */
+
+enum { mk_F_RECURSIVE, mk_F_SIMPLE };
+enum { mk_O_DEFAULT, mk_O_ENV, mk_O_FILE, mk_O_ENV_OVERRIDE, mk_O_CMDLINE, mk_O_OVERRIDE, mk_O_AUTOMATIC };
+static const char *const mk_origin_names[] = { "default", "environment", "file", "environment override", "command line", "override", "automatic" };
+struct mk_var { struct mk_var *next; char *name, *value; int flavor, origin, exported, expanding, append; const char *file; int line; };
+struct mk_vtab { struct mk_var *b[256]; };
+struct mk_scope { struct mk_scope *up; struct mk_vtab *t; };
+static struct mk_vtab mk_globals;
+static struct mk_scope *mk_scope;    /* automatic and target-specific variables, around the globals */
+static int mk_env_overrides, mk_export_all;
+
+static unsigned mk_hash(const char *s, size_t n) { unsigned h = 5381; while (n--) h = h * 33 + (unsigned char)*s++; return h; }
+static struct mk_var *mk_vt_find(struct mk_vtab *t, const char *name, size_t n)
+{
+    struct mk_var *v;
+    for (v = t->b[mk_hash(name, n) & 255]; v; v = v->next) if (!strncmp(v->name, name, n) && !v->name[n]) return v;
+    return NULL;
+}
+static struct mk_var *mk_vt_make(struct mk_vtab *t, const char *name, size_t n)
+{
+    struct mk_var *v = mk_vt_find(t, name, n);
+    unsigned h;
+    if (v) return v;
+    v = mk_xmalloc(sizeof *v); memset(v, 0, sizeof *v);
+    v->name = mk_xstrndup(name, n); v->value = mk_xstrdup("");
+    h = mk_hash(name, n) & 255; v->next = t->b[h]; t->b[h] = v;
+    v->exported = -1;   /* not said either way */
+    return v;
+}
+/* the variable a name means here, and the scope it was found in (NULL: the globals) */
+static struct mk_var *mk_lookup(const char *name, size_t n, struct mk_scope **where)
+{
+    struct mk_scope *s;
+    struct mk_var *v;
+    for (s = mk_scope; s; s = s->up) if ((v = mk_vt_find(s->t, name, n))) { if (where) *where = s; return v; }
+    if (where) *where = NULL;
+    return mk_vt_find(&mk_globals, name, n);
+}
+static void mk_set_var(struct mk_vtab *t, const char *name, const char *value, int flavor, int origin)
+{
+    struct mk_var *v = mk_vt_make(t, name, strlen(name));
+    free(v->value);
+    v->value = mk_xstrdup(value);
+    v->flavor = flavor; v->origin = origin;
+}
+
+static void mk_expand_into(struct mk_buf *out, const char *s);
+static char *mk_expand(const char *s) { struct mk_buf b = { 0 }; mk_expand_into(&b, s); return mk_b_take(&b); }
+
+static void mk_var_value_into(struct mk_buf *out, struct mk_var *v, struct mk_scope *where)
+{
+    if (v->append) {   /* target-specific +=: what is outside, then this */
+        struct mk_scope *save = mk_scope;
+        struct mk_var *o;
+        struct mk_scope *w2;
+        mk_scope = where ? where->up : NULL;
+        o = mk_lookup(v->name, strlen(v->name), &w2);
+        if (o) { size_t before = out->n; mk_var_value_into(out, o, w2); if (out->n > before && *v->value) mk_b_addc(out, ' '); }
+        mk_scope = save;
+    }
+    if (v->flavor == mk_F_SIMPLE) { mk_b_adds(out, v->value); return; }
+    if (v->expanding) mk_fatal_at(v->file ? v->file : mk_cur_file, v->file ? v->line : mk_cur_line, "Recursive variable '%s' references itself (eventually)", v->name);
+    v->expanding = 1;
+    mk_expand_into(out, v->value);
+    v->expanding = 0;
+}
+static char *mk_var_value(const char *name)
+{
+    struct mk_scope *w;
+    struct mk_var *v = mk_lookup(name, strlen(name), &w);
+    struct mk_buf b = { 0 };
+    if (v) mk_var_value_into(&b, v, w);
+    return mk_b_take(&b);
+}
+
+/* ---- the functions ---- */
+
+/* does word match pattern (one %, or none), and the stem */
+static int mk_pmatch(const char *pat, size_t pl, const char *w, size_t wl, const char **stem, size_t *sl)
+{
+    const char *pc = memchr(pat, '%', pl);
+    if (!pc) return pl == wl && !memcmp(pat, w, wl);
+    {
+        size_t pre = pc - pat, suf = pl - pre - 1;
+        if (wl < pre + suf || memcmp(w, pat, pre) || memcmp(w + wl - suf, pc + 1, suf)) return 0;
+        if (stem) { *stem = w + pre; *sl = wl - pre - suf; }
+        return 1;
+    }
+}
+/* patsubst for one word: pattern and replacement may use % (and \% for a plain %, kept simple here) */
+static void mk_patsubst_word(struct mk_buf *out, const char *pat, const char *rep, const char *w, size_t wl)
+{
+    const char *stem;
+    size_t sl;
+    if (!mk_pmatch(pat, strlen(pat), w, wl, &stem, &sl)) { mk_b_addn(out, w, wl); return; }
+    if (!strchr(pat, '%')) { mk_b_adds(out, rep); return; }
+    {
+        const char *rc = strchr(rep, '%');
+        if (!rc) { mk_b_adds(out, rep); return; }
+        mk_b_addn(out, rep, rc - rep);
+        mk_b_addn(out, stem, sl);
+        mk_b_adds(out, rc + 1);
+    }
+}
+static void mk_patsubst_list(struct mk_buf *out, const char *pat, const char *rep, const char *text)
+{
+    const char *p = text, *w;
+    size_t l;
+    int first = 1;
+    while ((w = mk_next_word(&p, &l))) {
+        if (!first) mk_b_addc(out, ' ');
+        first = 0;
+        mk_patsubst_word(out, pat, rep, w, l);
+    }
+}
+
+static int mk_str_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static void mk_join_words(struct mk_buf *out, struct mk_words *w)
+{
+    int i;
+    for (i = 0; i < w->n; i++) { if (i) mk_b_addc(out, ' '); mk_b_adds(out, w->v[i]); }
+}
+static char *mk_shell_output(const char *mk_cmd, int *status);
+static void mk_eval_text(const char *text, const char *file, int line);
+static int mk_file_exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
+
+/* the arguments of a function, split at top-level commas; the last one keeps its commas past nmax */
+static void mk_split_args(const char *s, size_t n, int nmax, struct mk_words *w)
+{
+    size_t i, start = 0;
+    int depth = 0;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '(' || c == '{') depth++;
+        else if (c == ')' || c == '}') depth--;
+        else if (c == ',' && !depth && (nmax <= 0 || w->n < nmax - 1)) { mk_w_add(w, mk_xstrndup(s + start, i - start)); start = i + 1; }
+    }
+    mk_w_add(w, mk_xstrndup(s + start, n - start));
+}
+static char *mk_x(const char *s) { return mk_expand(s); }
+
+static int mk_func_call(struct mk_buf *out, const char *name, size_t nl, const char *args, size_t al);
+
+static const char *const mk_fnames[] = { "subst", "patsubst", "strip", "findstring", "filter", "filter-out", "sort", "word",
+    "wordlist", "words", "firstword", "lastword", "dir", "notdir", "suffix", "basename", "addsuffix", "addprefix", "join",
+    "wildcard", "realpath", "abspath", "if", "or", "and", "foreach", "call", "value", "eval", "origin", "flavor", "shell",
+    "error", "warning", "info", "file", NULL };
+static int mk_is_func(const char *s, size_t n)
+{
+    int i;
+    for (i = 0; mk_fnames[i]; i++) if (strlen(mk_fnames[i]) == n && !strncmp(mk_fnames[i], s, n)) return 1;
+    return 0;
+}
+
+static int mk_func_call(struct mk_buf *out, const char *name, size_t nl, const char *args, size_t al)
+{
+    struct mk_words a = { 0 };
+    char fn[32];
+    if (nl >= sizeof fn) return 0;
+    memcpy(fn, name, nl); fn[nl] = 0;
+#define mk_IS(s) (!strcmp(fn, s))
+#define mk_ARGS(n) mk_split_args(args, al, n, &a)
+    if (mk_IS("if")) {
+        char *c;
+        mk_ARGS(3);
+        c = mk_x(a.v[0]);
+        { char *t = mk_strip(c); free(c); c = t; }
+        if (*c) { char *r = mk_x(a.v[1]); mk_b_adds(out, r); free(r); }
+        else if (a.n > 2) { char *r = mk_x(a.v[2]); mk_b_adds(out, r); free(r); }
+        free(c);
+    } else if (mk_IS("or") || mk_IS("and")) {
+        int i, isor = mk_IS("or");
+        char *r = NULL;
+        mk_ARGS(0);
+        for (i = 0; i < a.n; i++) {
+            char *t = mk_x(a.v[i]), *s = mk_strip(t);
+            free(t);
+            free(r); r = s;
+            if (isor ? *s != 0 : *s == 0) break;
+        }
+        if (r && (isor ? *r : 1)) mk_b_adds(out, r);
+        free(r);
+    } else if (mk_IS("foreach")) {
+        char *vn, *list;
+        const char *p, *w;
+        size_t l;
+        int first = 1;
+        struct mk_vtab t;
+        struct mk_scope sc;
+        mk_ARGS(3);
+        if (a.n < 3) mk_fatal("insufficient number of arguments (%d) to function 'foreach'", a.n);
+        vn = mk_x(a.v[0]); { char *s = mk_strip(vn); free(vn); vn = s; }
+        list = mk_x(a.v[1]);
+        memset(&t, 0, sizeof t);
+        sc.up = mk_scope; sc.t = &t;
+        mk_scope = &sc;
+        for (p = list; (w = mk_next_word(&p, &l));) {
+            char *val = mk_xstrndup(w, l), *r;
+            mk_set_var(&t, vn, val, mk_F_SIMPLE, mk_O_AUTOMATIC);
+            free(val);
+            r = mk_x(a.v[2]);
+            if (!first && *r) mk_b_addc(out, ' ');
+            if (*r) first = 0;
+            mk_b_adds(out, r);
+            free(r);
+        }
+        mk_scope = sc.up;
+        free(vn); free(list);
+    } else if (mk_IS("call")) {
+        char *vn;
+        struct mk_vtab t;
+        struct mk_scope sc;
+        struct mk_var *v;
+        int i;
+        mk_ARGS(0);
+        vn = mk_x(a.v[0]); { char *s = mk_strip(vn); free(vn); vn = s; }
+        memset(&t, 0, sizeof t);
+        for (i = 0; i < 100; i++) {
+            char num[16];
+            char *val = i < a.n ? (i ? mk_x(a.v[i]) : mk_xstrdup(vn)) : mk_xstrdup("");
+            sprintf(num, "%d", i);
+            mk_set_var(&t, num, val, mk_F_SIMPLE, mk_O_AUTOMATIC);
+            free(val);
+            if (i >= a.n && i > 9) break;
+        }
+        sc.up = mk_scope; sc.t = &t;
+        mk_scope = &sc;
+        v = mk_lookup(vn, strlen(vn), NULL);
+        if (v) {
+            if (v->flavor == mk_F_SIMPLE) mk_b_adds(out, v->value);
+            else if (mk_is_func(vn, strlen(vn))) {   /* $(call builtin,...) */
+                struct mk_buf bb = { 0 };
+                int k;
+                for (k = 1; k < a.n; k++) { if (k > 1) mk_b_addc(&bb, ','); mk_b_adds(&bb, a.v[k]); }
+                mk_func_call(out, vn, strlen(vn), mk_b_str(&bb), bb.n);
+                free(bb.s);
+            } else { v->expanding = 0; mk_expand_into(out, v->value); }
+        } else if (mk_is_func(vn, strlen(vn))) {
+            struct mk_buf bb = { 0 };
+            int k;
+            for (k = 1; k < a.n; k++) { char *e = mk_x(a.v[k]); if (k > 1) mk_b_addc(&bb, ','); mk_b_adds(&bb, e); free(e); }
+            mk_func_call(out, vn, strlen(vn), mk_b_str(&bb), bb.n);
+            free(bb.s);
+        }
+        mk_scope = sc.up;
+        free(vn);
+    } else {
+        /* every other function takes its arguments expanded */
+        int nmax = mk_IS("subst") || mk_IS("patsubst") ? 3 : mk_IS("word") || mk_IS("wordlist") ? 3 : mk_IS("filter") || mk_IS("filter-out") || mk_IS("findstring")
+            || mk_IS("addsuffix") || mk_IS("addprefix") || mk_IS("join") ? 2 : mk_IS("error") || mk_IS("warning") || mk_IS("info") || mk_IS("shell") || mk_IS("strip")
+            || mk_IS("value") || mk_IS("origin") || mk_IS("flavor") || mk_IS("eval") || mk_IS("wildcard") || mk_IS("realpath") || mk_IS("abspath") ? 1 : mk_IS("file") ? 2 : 0;
+        int i;
+        mk_ARGS(nmax);
+        if (mk_IS("value") || mk_IS("origin") || mk_IS("flavor")) {
+            char *vn = mk_x(a.v[0]), *s = mk_strip(vn);
+            struct mk_var *v = mk_lookup(s, strlen(s), NULL);
+            free(vn);
+            if (mk_IS("value")) { if (v) mk_b_adds(out, v->value); }
+            else if (mk_IS("origin")) {
+                if (!v) mk_b_adds(out, "undefined");
+                else mk_b_adds(out, mk_origin_names[v->origin == mk_O_FILE && mk_env_overrides ? mk_O_FILE : v->origin]);
+            } else mk_b_adds(out, !v ? "undefined" : v->flavor == mk_F_SIMPLE ? "simple" : "recursive");
+            free(s);
+            mk_w_free(&a);
+            return 1;
+        }
+        for (i = 0; i < a.n; i++) { char *e = mk_x(a.v[i]); free(a.v[i]); a.v[i] = e; }
+        if (mk_IS("subst")) {
+            const char *from, *to, *t, *f;
+            if (a.n < 3) mk_fatal("insufficient number of arguments (%d) to function 'subst'", a.n);
+            from = a.v[0]; to = a.v[1]; t = a.v[2];
+            if (!*from) { mk_b_adds(out, t); mk_b_adds(out, to); }
+            else { while ((f = strstr(t, from))) { mk_b_addn(out, t, f - t); mk_b_adds(out, to); t = f + strlen(from); } mk_b_adds(out, t); }
+        } else if (mk_IS("patsubst")) {
+            char *p0, *r0;
+            if (a.n < 3) mk_fatal("insufficient number of arguments (%d) to function 'patsubst'", a.n);
+            p0 = mk_strip(a.v[0]); r0 = mk_strip(a.v[1]);
+            mk_patsubst_list(out, p0, r0, a.v[2]);
+            free(p0); free(r0);
+        } else if (mk_IS("strip")) {
+            const char *p = a.v[0], *w; size_t l; int first = 1;
+            while ((w = mk_next_word(&p, &l))) { if (!first) mk_b_addc(out, ' '); first = 0; mk_b_addn(out, w, l); }
+        } else if (mk_IS("findstring")) {
+            if (a.n > 1 && strstr(a.v[1], a.v[0])) mk_b_adds(out, a.v[0]);
+        } else if (mk_IS("filter") || mk_IS("filter-out")) {
+            struct mk_words pats = { 0 };
+            const char *p, *w;
+            size_t l;
+            int first = 1, out_ = mk_IS("filter-out");
+            if (a.n < 2) { mk_w_free(&a); return 1; }
+            mk_w_split(&pats, a.v[0]);
+            for (p = a.v[1]; (w = mk_next_word(&p, &l));) {
+                int m = 0, k;
+                for (k = 0; k < pats.n && !m; k++) m = mk_pmatch(pats.v[k], strlen(pats.v[k]), w, l, NULL, NULL);
+                if (m != out_) { if (!first) mk_b_addc(out, ' '); first = 0; mk_b_addn(out, w, l); }
+            }
+            mk_w_free(&pats);
+        } else if (mk_IS("sort")) {
+            struct mk_words w = { 0 };
+            int k, n = 0;
+            mk_w_split(&w, a.v[0]);
+            if (w.n) qsort(w.v, w.n, sizeof *w.v, mk_str_cmp);
+            for (k = 0; k < w.n; k++) if (!k || strcmp(w.v[k], w.v[k - 1])) { if (n++) mk_b_addc(out, ' '); mk_b_adds(out, w.v[k]); }
+            mk_w_free(&w);
+        } else if (mk_IS("word") || mk_IS("wordlist")) {
+            struct mk_words w = { 0 };
+            long s, e;
+            int k;
+            if (mk_IS("word")) {
+                if (a.n < 2) mk_fatal("insufficient number of arguments (%d) to function 'word'", a.n);
+                s = strtol(a.v[0], NULL, 10);
+                if (s <= 0) mk_fatal("first argument to 'word' function must be greater than 0");
+                mk_w_split(&w, a.v[1]);
+                if (s <= w.n) mk_b_adds(out, w.v[s - 1]);
+            } else {
+                if (a.n < 3) mk_fatal("insufficient number of arguments (%d) to function 'wordlist'", a.n);
+                s = strtol(a.v[0], NULL, 10); e = strtol(a.v[1], NULL, 10);
+                if (s <= 0) mk_fatal("invalid first argument to 'wordlist' function: '%s'", a.v[0]);
+                mk_w_split(&w, a.v[2]);
+                for (k = (int)s; k <= e && k <= w.n; k++) { if (k > s) mk_b_addc(out, ' '); mk_b_adds(out, w.v[k - 1]); }
+            }
+            mk_w_free(&w);
+        } else if (mk_IS("words")) {
+            struct mk_words w = { 0 };
+            char n[16];
+            mk_w_split(&w, a.v[0]);
+            sprintf(n, "%d", w.n); mk_b_adds(out, n);
+            mk_w_free(&w);
+        } else if (mk_IS("firstword") || mk_IS("lastword")) {
+            struct mk_words w = { 0 };
+            mk_w_split(&w, a.v[0]);
+            if (w.n) mk_b_adds(out, mk_IS("firstword") ? w.v[0] : w.v[w.n - 1]);
+            mk_w_free(&w);
+        } else if (mk_IS("dir") || mk_IS("notdir") || mk_IS("suffix") || mk_IS("basename")) {
+            const char *p = a.v[0], *w;
+            size_t l;
+            int first = 1;
+            while ((w = mk_next_word(&p, &l))) {
+                const char *sl = NULL, *dot = NULL, *q;
+                for (q = w; q < w + l; q++) { if (*q == '/') { sl = q; dot = NULL; } else if (*q == '.') dot = q; }
+                if (mk_IS("suffix") && !dot) continue;
+                if (!first) mk_b_addc(out, ' ');
+                first = 0;
+                if (mk_IS("dir")) { if (sl) mk_b_addn(out, w, sl - w + 1); else mk_b_adds(out, "./"); }
+                else if (mk_IS("notdir")) { if (sl) mk_b_addn(out, sl + 1, w + l - sl - 1); else mk_b_addn(out, w, l); }
+                else if (mk_IS("suffix")) mk_b_addn(out, dot, w + l - dot);
+                else mk_b_addn(out, w, dot ? (size_t)(dot - w) : l);
+            }
+        } else if (mk_IS("addsuffix") || mk_IS("addprefix")) {
+            const char *p, *w;
+            size_t l;
+            int first = 1, suf = mk_IS("addsuffix");
+            if (a.n < 2) { mk_w_free(&a); return 1; }
+            for (p = a.v[1]; (w = mk_next_word(&p, &l));) {
+                if (!first) mk_b_addc(out, ' ');
+                first = 0;
+                if (!suf) mk_b_adds(out, a.v[0]);
+                mk_b_addn(out, w, l);
+                if (suf) mk_b_adds(out, a.v[0]);
+            }
+        } else if (mk_IS("join")) {
+            struct mk_words x1 = { 0 }, x2 = { 0 };
+            int k, n;
+            mk_w_split(&x1, a.v[0]);
+            if (a.n > 1) mk_w_split(&x2, a.v[1]);
+            n = x1.n > x2.n ? x1.n : x2.n;
+            for (k = 0; k < n; k++) { if (k) mk_b_addc(out, ' '); if (k < x1.n) mk_b_adds(out, x1.v[k]); if (k < x2.n) mk_b_adds(out, x2.v[k]); }
+            mk_w_free(&x1); mk_w_free(&x2);
+        } else if (mk_IS("wildcard")) {
+            const char *p = a.v[0], *w;
+            size_t l;
+            struct mk_words all = { 0 };
+            int k;
+            while ((w = mk_next_word(&p, &l))) {
+                char *pat = mk_xstrndup(w, l);
+                glob_t g;
+                memset(&g, 0, sizeof g);
+                if (strpbrk(pat, "*?[")) {
+                    if (!glob(pat, 0, NULL, &g)) for (k = 0; k < (int)g.gl_pathc; k++) mk_w_add(&all, mk_xstrdup(g.gl_pathv[k]));
+                    for (k = 0; k < (int)g.gl_pathc; k++) free(g.gl_pathv[k]);
+                    free(g.gl_pathv);
+                } else if (mk_file_exists(pat)) mk_w_add(&all, mk_xstrdup(pat));
+                free(pat);
+            }
+            for (k = 0; k < all.n; k++) { if (k) mk_b_addc(out, ' '); mk_b_adds(out, all.v[k]); }
+            mk_w_free(&all);
+        } else if (mk_IS("realpath") || mk_IS("abspath")) {
+            const char *p = a.v[0], *w;
+            size_t l;
+            int first = 1, real = mk_IS("realpath");
+            char cwd[PATH_MAX];
+            if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "/");
+            while ((w = mk_next_word(&p, &l))) {
+                char in[PATH_MAX * 2], res[PATH_MAX];
+                char *path = mk_xstrndup(w, l);
+                if (path[0] == '/') snprintf(in, sizeof in, "%s", path); else snprintf(in, sizeof in, "%s/%s", cwd, path);
+                if (real) {
+                    /* links resolved: readlink each component */
+                    struct mk_buf r = { 0 };
+                    const char *q = in;
+                    int ok = 1, loops = 0;
+                    char *work = mk_xstrdup(in);
+                    mk_b_adds(&r, "");
+                    q = work;
+                    while (*q) {
+                        const char *e;
+                        char comp[PATH_MAX], lnk[PATH_MAX];
+                        ssize_t n;
+                        while (*q == '/') q++;
+                        if (!*q) break;
+                        e = strchr(q, '/'); if (!e) e = q + strlen(q);
+                        snprintf(comp, sizeof comp, "%.*s", (int)(e - q), q);
+                        q = e;
+                        if (!strcmp(comp, ".")) continue;
+                        if (!strcmp(comp, "..")) { while (r.n && r.s[r.n - 1] != '/') r.n--; if (r.n) r.n--; r.s[r.n] = 0; continue; }
+                        mk_b_addc(&r, '/'); mk_b_adds(&r, comp);
+                        n = readlink(r.s, lnk, sizeof lnk - 1);
+                        if (n >= 0) {
+                            char *rest = mk_xstrdup(q), *nw;
+                            lnk[n] = 0;
+                            if (++loops > 40) { ok = 0; free(rest); break; }
+                            while (r.n && r.s[r.n - 1] != '/') r.n--;
+                            if (r.n) r.n--;
+                            r.s[r.n] = 0;
+                            if (lnk[0] == '/') r.n = 0, r.s[0] = 0;
+                            nw = mk_xmalloc(strlen(lnk) + strlen(rest) + 2);
+                            sprintf(nw, "%s%s", lnk, rest);
+                            free(work); free(rest);
+                            work = nw; q = work;
+                            if (lnk[0] != '/') { /* relative to where the link is */ }
+                        } else if (errno != EINVAL) { ok = ok && mk_file_exists(r.s); }
+                    }
+                    if (ok && mk_file_exists(r.n ? r.s : "/")) { if (!first) mk_b_addc(out, ' '); first = 0; mk_b_adds(out, r.n ? r.s : "/"); }
+                    free(work); free(r.s);
+                } else {
+                    struct mk_buf r = { 0 };
+                    const char *q = in;
+                    while (*q) {
+                        const char *e;
+                        while (*q == '/') q++;
+                        if (!*q) break;
+                        e = strchr(q, '/'); if (!e) e = q + strlen(q);
+                        if (e - q == 1 && *q == '.') ;
+                        else if (e - q == 2 && q[0] == '.' && q[1] == '.') { while (r.n && r.s[r.n - 1] != '/') r.n--; if (r.n) r.n--; if (r.s) r.s[r.n] = 0; }
+                        else { mk_b_addc(&r, '/'); mk_b_addn(&r, q, e - q); }
+                        q = e;
+                    }
+                    snprintf(res, sizeof res, "%s", r.n ? r.s : "/");
+                    if (!first) mk_b_addc(out, ' ');
+                    first = 0;
+                    mk_b_adds(out, res);
+                    free(r.s);
+                }
+                free(path);
+            }
+        } else if (mk_IS("eval")) {
+            mk_eval_text(a.v[0], mk_cur_file, mk_cur_line);
+        } else if (mk_IS("shell")) {
+            int st;
+            char *o = mk_shell_output(a.v[0], &st), num[16];
+            mk_b_adds(out, o);
+            free(o);
+            sprintf(num, "%d", st);
+            mk_set_var(&mk_globals, ".SHELLSTATUS", num, mk_F_SIMPLE, mk_O_OVERRIDE);
+        } else if (mk_IS("error")) {
+            mk_fatal("%s", a.v[0]);
+        } else if (mk_IS("warning")) {
+            mk_warn_at(mk_cur_file, mk_cur_line, "%s", a.v[0]);
+        } else if (mk_IS("info")) {
+            fflush(stderr);
+            printf("%s\n", a.v[0]); fflush(stdout);
+        } else if (mk_IS("file")) {
+            char *spec = mk_strip(a.v[0]);
+            const char *fname = spec;
+            int app = 0;
+            if (spec[0] == '>') { fname++; if (*fname == '>') { app = 1; fname++; } fname = mk_skip_ws(fname); }
+            else if (spec[0] == '<') {
+                int fd;
+                fname = mk_skip_ws(spec + 1);
+                if ((fd = open(fname, O_RDONLY | O_CLOEXEC)) >= 0) {
+                    char tmp[4096];
+                    ssize_t n;
+                    size_t before = out->n;
+                    while ((n = read(fd, tmp, sizeof tmp)) > 0) mk_b_addn(out, tmp, n);
+                    close(fd);
+                    if (out->n > before && out->s[out->n - 1] == '\n') out->s[--out->n] = 0;
+                }
+                free(spec); mk_w_free(&a);
+                return 1;
+            } else mk_fatal("file: invalid file operation: %s", spec);
+            {
+                int fd = open(fname, O_WRONLY | O_CREAT | O_CLOEXEC | (app ? O_APPEND : O_TRUNC), 0666);
+                if (fd < 0) mk_fatal("open: %s: %s", fname, strerror(errno));
+                if (a.n > 1) { write(fd, a.v[1], strlen(a.v[1])); if (!*a.v[1] || a.v[1][strlen(a.v[1]) - 1] != '\n') write(fd, "\n", 1); }
+                close(fd);
+            }
+            free(spec);
+        }
+    }
+    mk_w_free(&a);
+    return 1;
+#undef mk_IS
+#undef mk_ARGS
+}
+
+/* $(name) ${name} $x $(name:a=b) $(function args) */
+static void mk_expand_into(struct mk_buf *out, const char *s)
+{
+    while (*s) {
+        const char *d = strchr(s, '$');
+        if (!d) { mk_b_adds(out, s); return; }
+        mk_b_addn(out, s, d - s);
+        s = d + 1;
+        if (!*s) return;
+        if (*s == '$') { mk_b_addc(out, '$'); s++; continue; }
+        if (*s == '(' || *s == '{') {
+            char open = *s, close = open == '(' ? ')' : '}';
+            const char *b = s + 1, *e;
+            int depth = 1;
+            for (e = b; *e; e++) {
+                if (*e == open) depth++;
+                else if (*e == close && !--depth) break;
+            }
+            if (!*e) mk_fatal("unterminated variable reference");
+            s = e + 1;
+            {
+                /* a function? its name, then a space */
+                size_t nl = 0;
+                while (b + nl < e && !mk_is_space((unsigned char)b[nl]) && b[nl] != '$' && b[nl] != ':' && b[nl] != open) nl++;
+                if (b + nl < e && mk_is_space((unsigned char)b[nl]) && mk_is_func(b, nl)) {
+                    const char *args = b + nl;
+                    while (args < e && mk_is_space((unsigned char)*args)) args++;
+                    mk_func_call(out, b, nl, args, e - args);
+                    continue;
+                }
+            }
+            {
+                /* a variable; the name may hold references, and :a=b substitutes */
+                char *inner = mk_xstrndup(b, e - b), *name, *colon = NULL;
+                int depth2 = 0;
+                char *q;
+                for (q = inner; *q; q++) {
+                    if (*q == '(' || *q == '{') depth2++;
+                    else if (*q == ')' || *q == '}') depth2--;
+                    else if (*q == ':' && !depth2) { colon = q; break; }
+                }
+                if (colon) {
+                    char *eq;
+                    depth2 = 0;
+                    for (eq = colon + 1; *eq; eq++) {
+                        if (*eq == '(' || *eq == '{') depth2++;
+                        else if (*eq == ')' || *eq == '}') depth2--;
+                        else if (*eq == '=' && !depth2) break;
+                    }
+                    if (*eq == '=') {
+                        char *vn, *from, *to, *val;
+                        *colon = 0; *eq = 0;
+                        vn = mk_expand(inner); from = mk_expand(colon + 1); to = mk_expand(eq + 1);
+                        val = mk_var_value(vn);
+                        if (strchr(from, '%')) mk_patsubst_list(out, from, to, val);
+                        else {
+                            /* .c=.o: a suffix of each word */
+                            const char *p = val, *w;
+                            size_t l, fl = strlen(from);
+                            int first = 1;
+                            while ((w = mk_next_word(&p, &l))) {
+                                if (!first) mk_b_addc(out, ' ');
+                                first = 0;
+                                if (l >= fl && !memcmp(w + l - fl, from, fl)) { mk_b_addn(out, w, l - fl); mk_b_adds(out, to); }
+                                else mk_b_addn(out, w, l);
+                            }
+                        }
+                        free(vn); free(from); free(to); free(val); free(inner);
+                        continue;
+                    }
+                }
+                name = mk_expand(inner);
+                {
+                    struct mk_scope *w;
+                    struct mk_var *v = mk_lookup(name, strlen(name), &w);
+                    if (v) mk_var_value_into(out, v, w);
+                    else if ((name[0] == '@' || name[0] == '<' || name[0] == '^' || name[0] == '+' || name[0] == '?' || name[0] == '*' || name[0] == '%' || name[0] == '|')
+                             && (name[1] == 'D' || name[1] == 'F') && !name[2]) {
+                        /* $(@D) $(@F) ... */
+                        char base[2] = { name[0], 0 };
+                        char *val = mk_var_value(base);
+                        const char *p = val, *wd;
+                        size_t l;
+                        int first = 1;
+                        while ((wd = mk_next_word(&p, &l))) {
+                            const char *sl = NULL, *qq;
+                            for (qq = wd; qq < wd + l; qq++) if (*qq == '/') sl = qq;
+                            if (!first) mk_b_addc(out, ' ');
+                            first = 0;
+                            if (name[1] == 'D') { if (sl) mk_b_addn(out, wd, sl == wd ? 1 : (size_t)(sl - wd)); else mk_b_addc(out, '.'); }
+                            else { if (sl) mk_b_addn(out, sl + 1, wd + l - sl - 1); else mk_b_addn(out, wd, l); }
+                        }
+                        free(val);
+                    }
+                }
+                free(name); free(inner);
+            }
+            continue;
+        }
+        {   /* one character */
+            struct mk_scope *w;
+            struct mk_var *v = mk_lookup(s, 1, &w);
+            if (v) mk_var_value_into(out, v, w);
+            s++;
+        }
+    }
+}
+
+/* ---- targets and rules ---- */
+
+struct mk_rline { char *text; const char *file; int line; };
+struct mk_recipe { struct mk_rline *v; int n; const char *file; int line; };
+struct mk_tvar { char *name, *value; int op, override_; };
+struct mk_dep { struct mk_dep *next; struct mk_target *t; int order_only, rule; };
+static int mk_cur_rule;   /* which rule line a prerequisite came from */
+struct mk_target {
+    struct mk_target *hnext;
+    char *name;
+    struct mk_dep *deps;
+    struct mk_recipe *mk_recipe;
+    struct mk_tvar *tvars; int ntvars;
+    int phony, silent, ignore, precious, is_target, mentioned, double_colon;
+    /* while making */
+    int resolved, state, remade, exists, ran, failed_dep, implicit, recipe_rule, intermediate;
+    struct mk_dep *alldeps;
+    struct mk_recipe *use;
+    char *stem;
+    struct timespec mtime;
+    struct mk_target *rule_file;   /* not used */
+};
+enum { mk_S_NEW, mk_S_VISITING, mk_S_READY, mk_S_RUNNING, mk_S_DONE, mk_S_FAILED };
+static struct mk_target *mk_ttab[1024];
+static struct mk_target *mk_target_find(const char *name)
+{
+    struct mk_target *t;
+    for (t = mk_ttab[mk_hash(name, strlen(name)) & 1023]; t; t = t->hnext) if (!strcmp(t->name, name)) return t;
+    return NULL;
+}
+static struct mk_target *mk_target_get(const char *name)
+{
+    struct mk_target *t = mk_target_find(name);
+    unsigned h;
+    if (t) return t;
+    t = mk_xmalloc(sizeof *t); memset(t, 0, sizeof *t);
+    t->name = mk_xstrdup(name);
+    h = mk_hash(name, strlen(name)) & 1023; t->hnext = mk_ttab[h]; mk_ttab[h] = t;
+    return t;
+}
+static void mk_add_dep(struct mk_target *t, struct mk_target *d, int oo)
+{
+    struct mk_dep **p, *n;
+    for (p = &t->deps; *p; p = &(*p)->next) ;
+    n = mk_xmalloc(sizeof *n); n->t = d; n->order_only = oo; n->next = NULL; n->rule = mk_cur_rule;
+    *p = n;
+    d->mentioned = 1;
+}
+
+struct mk_prule { char *mk_target; struct mk_words prereqs, orderonly; struct mk_recipe *mk_recipe; int builtin; };
+static struct mk_prule *mk_prules;
+static int mk_nprules;
+static struct mk_words mk_suffixes;
+static char *mk_default_goal;
+static int mk_all_silent, mk_all_ignore, mk_not_parallel, mk_delete_on_error, mk_posix_mode;
+
+static void mk_add_prule(const char *mk_target, struct mk_words *pre, struct mk_words *oo, struct mk_recipe *r, int builtin)
+{
+    int i;
+    /* the same target and prerequisites: the newer one replaces it */
+    for (i = 0; i < mk_nprules; i++) {
+        struct mk_prule *p = &mk_prules[i];
+        int k;
+        if (strcmp(p->mk_target, mk_target) || p->prereqs.n != pre->n) continue;
+        for (k = 0; k < pre->n; k++) if (strcmp(p->prereqs.v[k], pre->v[k])) break;
+        if (k < pre->n) continue;
+        if (!r) { memmove(mk_prules + i, mk_prules + i + 1, (mk_nprules - i - 1) * sizeof *mk_prules); mk_nprules--; return; }   /* no recipe: cancels it */
+        p->mk_recipe = r; p->builtin = builtin;
+        return;
+    }
+    if (!r) return;
+    mk_prules = mk_xrealloc(mk_prules, (mk_nprules + 1) * sizeof *mk_prules);
+    mk_prules[mk_nprules].mk_target = mk_xstrdup(mk_target);
+    mk_prules[mk_nprules].prereqs = *pre; memset(pre, 0, sizeof *pre);
+    mk_prules[mk_nprules].orderonly = *oo; memset(oo, 0, sizeof *oo);
+    mk_prules[mk_nprules].mk_recipe = r;
+    mk_prules[mk_nprules].builtin = builtin;
+    mk_nprules++;
+}
+
+/* .POSIX: what POSIX says the defaults are, and sh -e for recipes */
+static void mk_posix_defaults(void)
+{
+    static const char *const d[] = { "CC", "c99", "CFLAGS", "-O1", "FC", "fort77", "FFLAGS", "-O1", "SCCSFLAGS", "", "SCCSGETFLAGS", "-s", NULL };
+    int i;
+    for (i = 0; d[i]; i += 2) {
+        struct mk_var *v = mk_vt_find(&mk_globals, d[i], strlen(d[i]));
+        if (!v || v->origin == mk_O_DEFAULT) mk_set_var(&mk_globals, d[i], d[i + 1], mk_F_RECURSIVE, mk_O_DEFAULT);
+    }
+    {
+        struct mk_var *v = mk_vt_find(&mk_globals, ".SHELLFLAGS", 11);
+        if (!v || v->origin == mk_O_DEFAULT) mk_set_var(&mk_globals, ".SHELLFLAGS", "-ec", mk_F_RECURSIVE, mk_O_DEFAULT);
+    }
+}
+
+/* ---- reading makefiles ---- */
+
+struct mk_cond { int mk_active, done, else_seen; };
+#define mk_MAXCOND 64
+struct mk_reader {
+    const char *file;
+    const char *p, *end;
+    int line;
+    struct mk_cond cs[mk_MAXCOND]; int nc;
+    struct mk_target **cur; int ncur;    /* the targets of the rule whose recipe follows */
+    struct mk_recipe *cur_recipe;
+    int cur_is_pattern; char **cur_patterns; int ncur_patterns;
+    int mk_cur_rule;
+};
+static struct mk_words mk_makefile_list;
+static void mk_read_file(const char *path, int must, int quiet_missing);
+
+static int mk_active(struct mk_reader *r) { int i; for (i = 0; i < r->nc; i++) if (!r->cs[i].mk_active) return 0; return 1; }
+
+/* a logical line: continuations joined. recipe lines keep their backslash-newlines for the shell */
+static char *mk_next_line(struct mk_reader *r, int *start_line, int *is_recipe)
+{
+    struct mk_buf b = { 0 };
+    int mk_recipe;
+    if (r->p >= r->end) return NULL;
+    *start_line = r->line;
+    mk_recipe = *r->p == '\t';
+    *is_recipe = mk_recipe;
+    for (;;) {
+        const char *e = memchr(r->p, '\n', r->end - r->p);
+        size_t n;
+        int bs = 0;
+        if (!e) e = r->end;
+        n = e - r->p;
+        { const char *q = e; while (q > r->p && q[-1] == '\\') { bs++; q--; } }
+        r->line++;
+        if (bs % 2 == 1) {
+            if (mk_recipe) { mk_b_addn(&b, r->p, n); mk_b_addc(&b, '\n'); }
+            else {
+                /* backslash-newline and the blanks around it become one space (in .POSIX, the blanks before it stay) */
+                size_t k = n - 1;
+                if (!mk_posix_mode) while (k > 0 && (r->p[k - 1] == ' ' || r->p[k - 1] == '\t')) k--;
+                mk_b_addn(&b, r->p, k);
+                mk_b_addc(&b, ' ');
+            }
+            r->p = e < r->end ? e + 1 : e;
+            if (r->p >= r->end) break;
+            if (mk_recipe) { if (*r->p == '\t') r->p++; }
+            else while (r->p < r->end && (*r->p == ' ' || *r->p == '\t')) r->p++;
+            continue;
+        }
+        mk_b_addn(&b, r->p, n);
+        r->p = e < r->end ? e + 1 : e;
+        break;
+    }
+    return mk_b_take(&b);
+}
+/* a # that is not \# ends the line, outside recipes */
+static void mk_cut_comment(char *s)
+{
+    char *p, *w;
+    for (p = s, w = s; *p; p++) {
+        if (*p == '\\' && p[1] == '#') { *w++ = '#'; p++; continue; }
+        if (*p == '#') break;
+        *w++ = *p;
+    }
+    *w = 0;
+}
+static int mk_word_is(const char *s, const char *kw, const char **rest)
+{
+    size_t l = strlen(kw);
+    if (strncmp(s, kw, l) || (s[l] && !mk_is_space((unsigned char)s[l]) && s[l] != '(')) return 0;
+    if (rest) *rest = mk_skip_ws(s + l);
+    return 1;
+}
+
+/* ifeq (a,b) ifeq "a" "b" ... */
+static int mk_cond_eval(const char *kind, const char *args)
+{
+    if (!strcmp(kind, "ifdef") || !strcmp(kind, "ifndef")) {
+        char *n = mk_expand(args), *s = mk_strip(n);
+        struct mk_var *v = mk_lookup(s, strlen(s), NULL);
+        int def = v && v->value[0];
+        free(n); free(s);
+        return !strcmp(kind, "ifdef") ? def : !def;
+    }
+    {
+        char *a1, *a2, *e1, *e2;
+        int eq;
+        const char *p = args;
+        if (*p == '(') {
+            int depth = 0;
+            const char *q, *comma = NULL, *end = NULL;
+            for (q = p + 1; *q; q++) {
+                if (*q == '(' || *q == '{') depth++;
+                else if ((*q == ')' || *q == '}') && depth) depth--;
+                else if (*q == ',' && !depth && !comma) comma = q;
+                else if (*q == ')' && !depth) { end = q; break; }
+            }
+            if (!comma || !end) mk_fatal("invalid syntax in conditional");
+            a1 = mk_xstrndup(p + 1, comma - p - 1);
+            a2 = mk_xstrndup(comma + 1, end - comma - 1);
+            { char *t = a1; size_t l = strlen(t); while (l && mk_is_space((unsigned char)t[l - 1])) t[--l] = 0; }
+            { char *t = mk_strip(a2); free(a2); a2 = t; }
+        } else if (*p == '"' || *p == '\'') {
+            const char *q = strchr(p + 1, *p), *r2;
+            if (!q) mk_fatal("invalid syntax in conditional");
+            a1 = mk_xstrndup(p + 1, q - p - 1);
+            r2 = mk_skip_ws(q + 1);
+            if (*r2 != '"' && *r2 != '\'') mk_fatal("invalid syntax in conditional");
+            q = strchr(r2 + 1, *r2);
+            if (!q) mk_fatal("invalid syntax in conditional");
+            a2 = mk_xstrndup(r2 + 1, q - r2 - 1);
+        } else mk_fatal("invalid syntax in conditional");
+        e1 = mk_expand(a1); e2 = mk_expand(a2);
+        eq = !strcmp(e1, e2);
+        free(a1); free(a2); free(e1); free(e2);
+        return !strcmp(kind, "ifeq") ? eq : !eq;
+    }
+}
+
+static int mk_find_op(const char *s, const char **opstart, int *op)
+{
+    /* the first : or = outside references; = may come after :: : + ? ! */
+    const char *p;
+    int depth = 0;
+    for (p = s; *p; p++) {
+        if (*p == '$' && (p[1] == '(' || p[1] == '{')) { depth++; p++; continue; }
+        if (depth && (*p == '(' || *p == '{')) { depth++; continue; }
+        if (depth && (*p == ')' || *p == '}')) { depth--; continue; }
+        if (depth) continue;
+        if (*p == '=') {
+            if (p > s && (p[-1] == '+' || p[-1] == '?' || p[-1] == '!')) { *opstart = p - 1; *op = p[-1]; return 1; }
+            *opstart = p; *op = '='; return 1;
+        }
+        if (*p == ':') {
+            if (p[1] == '=') { *opstart = p; *op = ':'; return 1; }
+            if (p[1] == ':' && p[2] == '=') { *opstart = p; *op = ':'; return 1; }
+            if (p[1] == ':' && p[2] == ':' && p[3] == '=') { *opstart = p; *op = ':'; return 1; }
+            *opstart = p; *op = 'r';   /* a rule */
+            return 1;
+        }
+    }
+    return 0;
+}
+static int mk_op_len(const char *opstart, int op)
+{
+    if (op == '=') return 1;
+    if (op == ':') return opstart[1] == '=' ? 2 : opstart[2] == '=' ? 3 : 4;
+    return 2;
+}
+
+/* NAME op value, in the globals (or a target's list) */
+static void mk_assign(const char *name, int op, const char *value, int origin, int override_, int export_)
+{
+    struct mk_var *v = mk_vt_find(&mk_globals, name, strlen(name));
+    if (v && !override_) {
+        if (v->origin == mk_O_CMDLINE && origin == mk_O_FILE) return;
+        if (v->origin == mk_O_OVERRIDE && origin != mk_O_OVERRIDE) return;
+        if ((v->origin == mk_O_ENV_OVERRIDE || (v->origin == mk_O_ENV && mk_env_overrides)) && origin == mk_O_FILE) return;
+    }
+    if (override_) origin = mk_O_OVERRIDE;
+    if (op == '?' && v) return;
+    if (op == '+' && v) {
+        struct mk_buf b = { 0 };
+        mk_b_adds(&b, v->value);
+        if (v->flavor == mk_F_SIMPLE) { char *e = mk_expand(value); if (*v->value && *e) mk_b_addc(&b, ' '); mk_b_adds(&b, e); free(e); }
+        else { if (*v->value && *value) mk_b_addc(&b, ' '); mk_b_adds(&b, value); }
+        free(v->value); v->value = mk_b_take(&b);
+        if (origin > v->origin || v->origin == mk_O_DEFAULT) v->origin = origin;
+        if (export_) v->exported = 1;
+        return;
+    }
+    v = mk_vt_make(&mk_globals, name, strlen(name));
+    v->file = mk_cur_file; v->line = mk_cur_line;
+    free(v->value);
+    if (op == ':') { v->value = mk_expand(value); v->flavor = mk_F_SIMPLE; }
+    else if (op == '!') { int st; char *c = mk_expand(value); v->value = mk_shell_output(c, &st); free(c); v->flavor = mk_F_RECURSIVE; }
+    else { v->value = mk_xstrdup(value); v->flavor = mk_F_RECURSIVE; }
+    v->origin = origin;
+    if (export_) v->exported = 1;
+}
+
+static struct mk_recipe *mk_recipe_new(const char *file, int line) { struct mk_recipe *r = mk_xmalloc(sizeof *r); memset(r, 0, sizeof *r); r->file = file; r->line = line; return r; }
+static void mk_recipe_add(struct mk_recipe *r, const char *text, const char *file, int line)
+{
+    if (!r->n) r->line = line;
+    r->v = mk_xrealloc(r->v, (r->n + 1) * sizeof *r->v);
+    r->v[r->n].text = mk_xstrdup(text); r->v[r->n].file = file; r->v[r->n].line = line;
+    r->n++;
+}
+
+static int mk_is_special(const char *n) { return n[0] == '.' && isupper((unsigned char)n[1]); }
+
+/* targets : prerequisites [| order-only] [; recipe]   and   targets : VAR = value */
+static void mk_rule_line(struct mk_reader *r, char *line, const char *colon, int line_no)
+{
+    char *tpart = mk_xstrndup(line, colon - line), *tx, *rest;
+    const char *after = colon + 1, *semi;
+    int dbl = 0, i;
+    struct mk_words targets = { 0 };
+    char *recipe_text = NULL;
+    if (*after == ':') { dbl = 1; after++; }
+    tx = mk_expand(tpart);
+    mk_w_split(&targets, tx);
+    free(tx); free(tpart);
+    /* ; starts a recipe on the same line */
+    {
+        const char *p;
+        int depth = 0;
+        semi = NULL;
+        for (p = after; *p; p++) {
+            if (*p == '$' && (p[1] == '(' || p[1] == '{')) { depth++; p++; }
+            else if (depth && (*p == ')' || *p == '}')) depth--;
+            else if (!depth && *p == ';') { semi = p; break; }
+        }
+    }
+    rest = semi ? mk_xstrndup(after, semi - after) : mk_xstrdup(after);
+    if (semi) recipe_text = mk_xstrdup(semi + 1);
+    r->ncur = 0; r->cur_recipe = NULL; r->cur_is_pattern = 0;
+    mk_cur_rule++;
+    if (!targets.n) {
+        if (*mk_skip_ws(rest) || recipe_text) mk_fatal_at(r->file, line_no, "missing target pattern");
+        free(rest); free(recipe_text);
+        return;
+    }
+    {   /* a target-specific variable? */
+        const char *ops;
+        int op;
+        char *rc = mk_xstrdup(rest);
+        mk_cut_comment(rc);
+        if (mk_find_op(rc, &ops, &op) && op != 'r' && !recipe_text) {
+            char *nm = mk_xstrndup(rc, ops - rc), *val, *nmx, *nms;
+            int ovr = 0;
+            const char *vp = ops + mk_op_len(ops, op);
+            nmx = mk_expand(nm);
+            nms = mk_strip(nmx);
+            if (mk_word_is(nms, "override", NULL)) { char *t = mk_strip(nms + 8); free(nms); nms = t; ovr = 1; }
+            if (mk_word_is(nms, "export", NULL)) { char *t = mk_strip(nms + 6); free(nms); nms = t; }
+            if (mk_word_is(nms, "private", NULL)) { char *t = mk_strip(nms + 7); free(nms); nms = t; }
+            val = mk_xstrdup(mk_skip_ws(vp));
+            { size_t l = strlen(val); while (l && mk_is_space((unsigned char)val[l - 1])) val[--l] = 0; }
+            if (op == ':') { char *e = mk_expand(val); free(val); val = e; }
+            for (i = 0; i < targets.n; i++) {
+                if (strchr(targets.v[i], '%')) continue;   /* pattern-specific: not supported, ignored */
+                struct mk_target *t = mk_target_get(targets.v[i]);
+                t->tvars = mk_xrealloc(t->tvars, (t->ntvars + 1) * sizeof *t->tvars);
+                t->tvars[t->ntvars].name = mk_xstrdup(nms);
+                t->tvars[t->ntvars].value = mk_xstrdup(val);
+                t->tvars[t->ntvars].op = op;
+                t->tvars[t->ntvars].override_ = ovr;
+                t->ntvars++;
+            }
+            free(nm); free(nmx); free(nms); free(val); free(rc); free(rest);
+            mk_w_free(&targets);
+            return;
+        }
+        free(rc);
+    }
+    mk_cut_comment(rest);
+    {
+        char *pre_x = NULL, *oo_x = NULL, *bar, *pat_part = NULL;
+        struct mk_words pre = { 0 }, oo = { 0 };
+        /* static pattern: targets : target-pattern : prereq-patterns */
+        {
+            const char *ops;
+            int op;
+            if (mk_find_op(rest, &ops, &op) && op == 'r') {
+                pat_part = mk_xstrndup(rest, ops - rest);
+                { char *t = mk_xstrdup(ops + 1); free(rest); rest = t; }
+            }
+        }
+        bar = NULL;
+        { char *p; int depth = 0; for (p = rest; *p; p++) { if (*p == '$' && (p[1] == '(' || p[1] == '{')) { depth++; p++; } else if (depth && (*p == ')' || *p == '}')) depth--; else if (!depth && *p == '|') { bar = p; break; } } }
+        if (bar) { *bar = 0; oo_x = mk_expand(bar + 1); }
+        pre_x = mk_expand(rest);
+        mk_w_split(&pre, pre_x);
+        if (oo_x) mk_w_split(&oo, oo_x);
+        free(pre_x); free(oo_x);
+        if (pat_part) {
+            char *px = mk_expand(pat_part), *tp = mk_strip(px);
+            free(px);
+            r->cur = mk_xrealloc(r->cur, targets.n * sizeof *r->cur);
+            r->ncur = 0;
+            r->cur_recipe = mk_recipe_new(r->file, line_no);
+            for (i = 0; i < targets.n; i++) {
+                const char *stem;
+                size_t sl;
+                struct mk_target *t;
+                int k;
+                if (!mk_pmatch(tp, strlen(tp), targets.v[i], strlen(targets.v[i]), &stem, &sl)) {
+                    mk_warn_at(r->file, line_no, "target '%s' doesn't match the target pattern", targets.v[i]);
+                    continue;
+                }
+                t = mk_target_get(targets.v[i]);
+                t->is_target = 1;
+                for (k = 0; k < pre.n; k++) {
+                    struct mk_buf bb = { 0 };
+                    char *st = mk_xstrndup(stem, sl);
+                    const char *pc = strchr(pre.v[k], '%');
+                    if (pc) { mk_b_addn(&bb, pre.v[k], pc - pre.v[k]); mk_b_adds(&bb, st); mk_b_adds(&bb, pc + 1); } else mk_b_adds(&bb, pre.v[k]);
+                    mk_add_dep(t, mk_target_get(mk_b_str(&bb)), 0);
+                    free(bb.s); free(st);
+                }
+                for (k = 0; k < oo.n; k++) mk_add_dep(t, mk_target_get(oo.v[k]), 1);
+                t->stem = mk_xstrndup(stem, sl);
+                if (t->mk_recipe && t->mk_recipe->n) { mk_warn_at(r->file, line_no, "warning: overriding recipe for target '%s'", t->name); mk_warn_at(t->mk_recipe->file, t->mk_recipe->line, "warning: ignoring old recipe for target '%s'", t->name); }
+                t->mk_recipe = r->cur_recipe;
+                r->cur[r->ncur++] = t;
+            }
+            if (recipe_text) mk_recipe_add(r->cur_recipe, mk_skip_ws(recipe_text), r->file, line_no);
+            free(tp); free(pat_part); free(rest); free(recipe_text);
+            mk_w_free(&targets); mk_w_free(&pre); mk_w_free(&oo);
+            return;
+        }
+        /* a pattern rule */
+        if (strchr(targets.v[0], '%')) {
+            struct mk_recipe *rc = mk_recipe_new(r->file, line_no);
+            if (recipe_text) mk_recipe_add(rc, mk_skip_ws(recipe_text), r->file, line_no);
+            r->cur_is_pattern = 1;
+            r->cur_patterns = mk_xrealloc(r->cur_patterns, targets.n * sizeof *r->cur_patterns);
+            r->ncur_patterns = 0;
+            for (i = 0; i < targets.n; i++) {
+                struct mk_words p2 = { 0 }, o2 = { 0 };
+                int k;
+                for (k = 0; k < pre.n; k++) mk_w_add(&p2, mk_xstrdup(pre.v[k]));
+                for (k = 0; k < oo.n; k++) mk_w_add(&o2, mk_xstrdup(oo.v[k]));
+                mk_add_prule(targets.v[i], &p2, &o2, rc, 0);
+            }
+            r->cur_recipe = rc;
+            free(rest); free(recipe_text);
+            mk_w_free(&targets); mk_w_free(&pre); mk_w_free(&oo);
+            return;
+        }
+        r->cur = mk_xrealloc(r->cur, targets.n * sizeof *r->cur);
+        r->ncur = 0;
+        r->cur_recipe = mk_recipe_new(r->file, line_no);
+        if (recipe_text) mk_recipe_add(r->cur_recipe, mk_skip_ws(recipe_text), r->file, line_no);
+        for (i = 0; i < targets.n; i++) {
+            struct mk_target *t = mk_target_get(targets.v[i]);
+            int k;
+            const char *n = t->name;
+            if (!strcmp(n, ".PHONY")) { for (k = 0; k < pre.n; k++) mk_target_get(pre.v[k])->phony = 1; continue; }
+            if (!strcmp(n, ".SILENT")) { if (!pre.n) mk_all_silent = 1; for (k = 0; k < pre.n; k++) mk_target_get(pre.v[k])->silent = 1; continue; }
+            if (!strcmp(n, ".IGNORE")) { if (!pre.n) mk_all_ignore = 1; for (k = 0; k < pre.n; k++) mk_target_get(pre.v[k])->ignore = 1; continue; }
+            if (!strcmp(n, ".PRECIOUS") || !strcmp(n, ".SECONDARY")) { for (k = 0; k < pre.n; k++) mk_target_get(pre.v[k])->precious = 1; continue; }
+            if (!strcmp(n, ".SUFFIXES")) { if (!pre.n && !recipe_text) mk_w_free(&mk_suffixes); for (k = 0; k < pre.n; k++) mk_w_add(&mk_suffixes, mk_xstrdup(pre.v[k])); continue; }
+            if (!strcmp(n, ".NOTPARALLEL")) { mk_not_parallel = 1; continue; }
+            if (!strcmp(n, ".DELETE_ON_ERROR")) { mk_delete_on_error = 1; continue; }
+            if (!strcmp(n, ".POSIX")) { mk_posix_mode = 1; mk_posix_defaults(); continue; }
+            if (!strcmp(n, ".EXPORT_ALL_VARIABLES")) { mk_export_all = 1; continue; }
+            if (!strcmp(n, ".INTERMEDIATE") || !strcmp(n, ".SECONDEXPANSION") || !strcmp(n, ".ONESHELL") || !strcmp(n, ".LOW_RESOLUTION_TIME") || !strcmp(n, ".NOTINTERMEDIATE")) continue;
+            t->is_target = 1;
+            if (dbl) t->double_colon = 1;
+            for (k = 0; k < pre.n; k++) mk_add_dep(t, mk_target_get(pre.v[k]), 0);
+            for (k = 0; k < oo.n; k++) mk_add_dep(t, mk_target_get(oo.v[k]), 1);
+            if (!mk_default_goal && (!mk_is_special(n) || strchr(n, '/')) && n[0] != '.') mk_default_goal = mk_xstrdup(n);
+            else if (!mk_default_goal && n[0] == '.' && strchr(n, '/')) mk_default_goal = mk_xstrdup(n);
+            r->cur[r->ncur++] = t;
+        }
+        r->mk_cur_rule = mk_cur_rule;
+        if (r->ncur == 0) r->cur_recipe = NULL;
+        else if (recipe_text) {
+            /* a recipe given here replaces an older one (with a warning) */
+            for (i = 0; i < r->ncur; i++) {
+                struct mk_target *t = r->cur[i];
+                if (t->mk_recipe && t->mk_recipe->n && !t->double_colon) {
+                    mk_warn_at(r->file, line_no, "warning: overriding recipe for target '%s'", t->name);
+                    mk_warn_at(t->mk_recipe->file, t->mk_recipe->line, "warning: ignoring old recipe for target '%s'", t->name);
+                }
+                t->mk_recipe = r->cur_recipe;
+                t->recipe_rule = mk_cur_rule;
+            }
+        }
+        free(rest); free(recipe_text);
+        mk_w_free(&targets); mk_w_free(&pre); mk_w_free(&oo);
+    }
+}
+
+static void mk_read_text(struct mk_reader *r)
+{
+    char *line;
+    int ln, mk_recipe;
+    while ((line = mk_next_line(r, &ln, &mk_recipe))) {
+        char *s;
+        const char *rest;
+        mk_cur_file = r->file; mk_cur_line = ln;
+        /* a recipe line, after a rule */
+        if (mk_recipe && (r->cur_recipe || r->ncur) && mk_active(r)) {
+            if (r->cur_recipe) {
+                mk_recipe_add(r->cur_recipe, line + 1, r->file, ln);
+                if (!r->cur_is_pattern) {
+                    int i;
+                    for (i = 0; i < r->ncur; i++) if (r->cur[i]->mk_recipe != r->cur_recipe) {
+                        if (r->cur[i]->mk_recipe && r->cur[i]->mk_recipe->n && !r->cur[i]->double_colon) {
+                            mk_warn_at(r->file, ln, "warning: overriding recipe for target '%s'", r->cur[i]->name);
+                            mk_warn_at(r->cur[i]->mk_recipe->file, r->cur[i]->mk_recipe->line, "warning: ignoring old recipe for target '%s'", r->cur[i]->name);
+                        }
+                        r->cur[i]->mk_recipe = r->cur_recipe;
+                        r->cur[i]->recipe_rule = r->mk_cur_rule;
+                    }
+                }
+            }
+            free(line);
+            continue;
+        }
+        if (mk_recipe && mk_active(r)) {
+            /* a tab line outside a rule: blank or a comment is fine, anything else is an error */
+            char *t = mk_xstrdup(line);
+            mk_cut_comment(t);
+            if (*mk_skip_ws(t)) { free(t); mk_fatal_at(r->file, ln, "recipe commences before first target"); }
+            free(t); free(line);
+            continue;
+        }
+        s = line;
+        mk_cut_comment(s);
+        rest = mk_skip_ws(s);
+        if (!*rest) { free(line); continue; }
+        /* conditionals, even where nothing is read */
+        {
+            const char *a;
+            const char *kinds[] = { "ifeq", "ifneq", "ifdef", "ifndef" };
+            int k, handled = 0;
+            for (k = 0; k < 4; k++) if (mk_word_is(rest, kinds[k], &a)) {
+                if (r->nc >= mk_MAXCOND) mk_fatal("too many nested conditionals");
+                r->cs[r->nc].else_seen = 0;
+                if (mk_active(r)) { int v = mk_cond_eval(kinds[k], a); r->cs[r->nc].mk_active = v; r->cs[r->nc].done = v; }
+                else { r->cs[r->nc].mk_active = 0; r->cs[r->nc].done = 1; }
+                r->nc++;
+                handled = 1;
+                break;
+            }
+            if (handled) { free(line); continue; }
+            if (mk_word_is(rest, "else", &a)) {
+                struct mk_cond *c;
+                if (!r->nc) mk_fatal_at(r->file, ln, "extraneous 'else'");
+                c = &r->cs[r->nc - 1];
+                if (c->else_seen) mk_fatal_at(r->file, ln, "only one 'else' per conditional");
+                if (!*a) { c->else_seen = 1; c->mk_active = !c->done; c->done = 1; }
+                else {
+                    /* else ifeq ... */
+                    int outer;
+                    for (k = 0; k < 4; k++) if (mk_word_is(a, kinds[k], &rest)) break;
+                    if (k == 4) mk_fatal_at(r->file, ln, "extraneous text after 'else' directive");
+                    r->nc--; outer = mk_active(r); r->nc++;
+                    if (c->done || !outer) c->mk_active = 0;
+                    else { c->mk_active = mk_cond_eval(kinds[k], rest); c->done = c->mk_active; }
+                }
+                free(line);
+                continue;
+            }
+            if (mk_word_is(rest, "endif", NULL)) {
+                if (!r->nc) mk_fatal_at(r->file, ln, "extraneous 'endif'");
+                r->nc--;
+                free(line);
+                continue;
+            }
+        }
+        if (!mk_active(r)) {
+            /* a define in a branch not taken: skip to its endef */
+            if (mk_word_is(rest, "define", NULL) || (mk_word_is(rest, "override", &rest) && mk_word_is(rest, "define", NULL))) {
+                int depth = 1, l2, rc2;
+                char *m;
+                while (depth && (m = mk_next_line(r, &l2, &rc2))) {
+                    const char *q = mk_skip_ws(m);
+                    if (mk_word_is(q, "define", NULL)) depth++;
+                    else if (mk_word_is(q, "endef", NULL)) depth--;
+                    free(m);
+                }
+            }
+            free(line);
+            continue;
+        }
+        r->ncur = 0; r->cur_recipe = NULL; r->cur_is_pattern = 0;
+        {
+            const char *a;
+            int override_ = 0, export_ = 0, unexport = 0;
+            /* include */
+            if (mk_word_is(rest, "include", &a) || mk_word_is(rest, "-include", &a) || mk_word_is(rest, "sinclude", &a)) {
+                int must = rest[0] == 'i';
+                char *files = mk_expand(a);
+                struct mk_words w = { 0 };
+                int i;
+                mk_w_split(&w, files);
+                for (i = 0; i < w.n; i++) {
+                    glob_t g;
+                    memset(&g, 0, sizeof g);
+                    if (strpbrk(w.v[i], "*?[") && !glob(w.v[i], 0, NULL, &g)) {
+                        size_t k;
+                        for (k = 0; k < g.gl_pathc; k++) mk_read_file(g.gl_pathv[k], must, 0);
+                    } else mk_read_file(w.v[i], must, !must);
+                }
+                mk_w_free(&w); free(files); free(line);
+                mk_cur_file = r->file;
+                continue;
+            }
+            if (mk_word_is(rest, "vpath", NULL)) { free(line); continue; }
+            for (;;) {
+                if (mk_word_is(rest, "override", &a)) { override_ = 1; rest = a; continue; }
+                if (mk_word_is(rest, "export", &a)) { export_ = 1; rest = a; continue; }
+                if (mk_word_is(rest, "unexport", &a)) { unexport = 1; rest = a; continue; }
+                if (mk_word_is(rest, "private", &a)) { rest = a; continue; }
+                break;
+            }
+            if (mk_word_is(rest, "undefine", &a)) {
+                char *n = mk_expand(a), *nm = mk_strip(n);
+                struct mk_var *v = mk_vt_find(&mk_globals, nm, strlen(nm));
+                if (v && (override_ || v->origin != mk_O_CMDLINE)) { free(v->value); v->value = mk_xstrdup(""); v->origin = mk_O_FILE; }
+                if (v) {   /* gone: unlink it */
+                    struct mk_var **pp;
+                    for (pp = &mk_globals.b[mk_hash(nm, strlen(nm)) & 255]; *pp; pp = &(*pp)->next) if (*pp == v) { *pp = v->next; break; }
+                }
+                free(n); free(nm); free(line);
+                continue;
+            }
+            if (mk_word_is(rest, "define", &a)) {
+                /* define NAME [op] ... endef */
+                char *head = mk_xstrdup(a), *nm, *opp;
+                int op = '=', depth = 1, l2, rc2;
+                struct mk_buf val = { 0 };
+                char *m;
+                size_t hl = strlen(head);
+                while (hl && mk_is_space((unsigned char)head[hl - 1])) head[--hl] = 0;
+                if (hl >= 3 && !strcmp(head + hl - 3, "::=")) { op = ':'; head[hl - 3] = 0; }
+                else if (hl >= 2 && head[hl - 1] == '=' && strchr(":+?!", head[hl - 2])) { op = head[hl - 2]; head[hl - 2] = 0; }
+                else if (hl >= 1 && head[hl - 1] == '=') { op = '='; head[hl - 1] = 0; }
+                opp = mk_expand(head); nm = mk_strip(opp); free(opp);
+                while ((m = mk_next_line(r, &l2, &rc2))) {
+                    const char *q = mk_skip_ws(m);
+                    if (mk_word_is(q, "define", NULL)) depth++;
+                    else if (mk_word_is(q, "endef", NULL) && !--depth) { free(m); break; }
+                    if (val.n || val.s) mk_b_addc(&val, '\n');
+                    mk_b_adds(&val, m);
+                    free(m);
+                }
+                if (depth) mk_fatal_at(r->file, ln, "missing 'endef', unterminated 'define'");
+                mk_assign(nm, op, mk_b_str(&val), mk_O_FILE, override_, export_);
+                free(val.s); free(nm); free(head); free(line);
+                continue;
+            }
+            {
+                const char *ops;
+                int op;
+                if (mk_find_op(rest, &ops, &op)) {
+                    if (op == 'r') {
+                        if (export_ || unexport || override_) {
+                            /* export A B: just names, no rule */
+                        } else { mk_rule_line(r, (char *)rest, ops, ln); free(line); continue; }
+                    } else {
+                        char *nm = mk_xstrndup(rest, ops - rest), *nx, *ns, *val;
+                        const char *vp = mk_skip_ws(ops + mk_op_len(ops, op));
+                        nx = mk_expand(nm); ns = mk_strip(nx);
+                        val = mk_xstrdup(vp);
+                        if (!*ns) mk_fatal_at(r->file, ln, "empty variable name");
+                        mk_assign(ns, op, val, mk_O_FILE, override_, export_);
+                        if (unexport) { struct mk_var *v = mk_vt_find(&mk_globals, ns, strlen(ns)); if (v) v->exported = 0; }
+                        free(nm); free(nx); free(ns); free(val); free(line);
+                        continue;
+                    }
+                }
+            }
+            if (export_ || unexport) {
+                char *n = mk_expand(rest);
+                struct mk_words w = { 0 };
+                int i;
+                mk_w_split(&w, n);
+                if (!w.n) mk_export_all = export_;
+                for (i = 0; i < w.n; i++) { struct mk_var *v = mk_vt_make(&mk_globals, w.v[i], strlen(w.v[i])); v->exported = export_ ? 1 : 0; if (!mk_vt_find(&mk_globals, w.v[i], strlen(w.v[i]))) v->origin = mk_O_FILE; }
+                mk_w_free(&w); free(n); free(line);
+                continue;
+            }
+            {
+                /* a line that is only a reference, like $(eval ...) or $(info ...) */
+                char *e = mk_expand(rest), *es = mk_strip(e);
+                if (*es) {
+                    /* the expansion may have made a rule */
+                    const char *ops;
+                    int op;
+                    if (mk_find_op(es, &ops, &op)) {
+                        if (op == 'r') mk_rule_line(r, es, ops, ln);
+                        else mk_assign(mk_strip(mk_xstrndup(es, ops - es)), op, mk_skip_ws(ops + mk_op_len(ops, op)), mk_O_FILE, 0, 0);
+                    } else mk_fatal_at(r->file, ln, "missing separator");
+                }
+                free(e); free(es); free(line);
+            }
+        }
+    }
+    if (r->nc) mk_fatal_at(r->file, r->line, "missing 'endif'");
+}
+
+static void mk_read_buf(const char *file, const char *text, size_t len)
+{
+    struct mk_reader r;
+    memset(&r, 0, sizeof r);
+    r.file = file; r.p = text; r.end = text + len; r.line = 1;
+    mk_read_text(&r);
+}
+static void mk_eval_text(const char *text, const char *file, int line)
+{
+    const char *sf = mk_cur_file;
+    int sl = mk_cur_line;
+    mk_read_buf(file ? file : "(eval)", text, strlen(text));
+    mk_cur_file = sf; mk_cur_line = sl;
+}
+/* includes that were not there: make tries to make them, then reads everything again */
+struct mk_missing { char *path, *file; int line, must; };
+static struct mk_missing *mk_missing;
+static int mk_nmissing;
+static void mk_read_file(const char *path, int must, int quiet_missing)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct mk_buf b = { 0 };
+    char tmp[8192];
+    ssize_t n;
+    char *name;
+    (void)quiet_missing;
+    if (fd < 0) {
+        mk_missing = mk_xrealloc(mk_missing, (mk_nmissing + 1) * sizeof *mk_missing);
+        mk_missing[mk_nmissing].path = mk_xstrdup(path);
+        mk_missing[mk_nmissing].file = mk_xstrdup(mk_cur_file ? mk_cur_file : "");
+        mk_missing[mk_nmissing].line = mk_cur_line;
+        mk_missing[mk_nmissing].must = must;
+        mk_nmissing++;
+        return;
+    }
+    while ((n = read(fd, tmp, sizeof tmp)) > 0) mk_b_addn(&b, tmp, n);
+    close(fd);
+    name = mk_xstrdup(path);
+    mk_w_add(&mk_makefile_list, mk_xstrdup(path));
+    {
+        struct mk_buf ml = { 0 };
+        struct mk_var *v = mk_vt_find(&mk_globals, "MAKEFILE_LIST", 13);
+        if (v && *v->value) { mk_b_adds(&ml, v->value); mk_b_addc(&ml, ' '); }
+        mk_b_adds(&ml, path);
+        mk_set_var(&mk_globals, "MAKEFILE_LIST", mk_b_str(&ml), mk_F_SIMPLE, mk_O_FILE);
+        free(ml.s);
+    }
+    mk_read_buf(name, mk_b_str(&b), b.n);
+    free(b.s);
+}
+
+/* ---- running ---- */
+
+static int mk_jobs_max = 1, mk_jobs_running, mk_keep_going, mk_dry_run, mk_silent_flag, mk_ignore_flag, mk_always_make, mk_question, mk_touch_flag;
+static int mk_stop_starting, mk_any_error, mk_print_dir, mk_no_builtin_rules, mk_no_builtin_vars, mk_restarts;
+static char *mk_shell_path = "/bin/sh", *mk_shell_flags = "-c";
+static char mk_start_dir[PATH_MAX], mk_made_dir[PATH_MAX];
+static struct mk_words mk_cmdline_vars, mk_include_dirs;
+static char **mk_initial_env;
+
+static void mk_at_exit_dir(void)
+{
+    static int done;
+    if (mk_print_dir && !done) { done = 1; fflush(stdout); printf("%s: Leaving directory '%s'\n", mk_pfx(), mk_made_dir); fflush(stdout); }
+}
+
+static int mk_ts_newer(struct timespec a, struct timespec b) { return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec); }
+static void mk_restat(struct mk_target *t)
+{
+    struct stat st;
+    if (stat(t->name, &st) == 0) { t->exists = 1; t->mtime.tv_sec = st.st_mtime; t->mtime.tv_nsec = st.st_mtime_nsec; }
+    else { t->exists = 0; t->mtime.tv_sec = t->mtime.tv_nsec = 0; }
+}
+
+static int mk_valid_env_name(const char *s) { if (!*s || isdigit((unsigned char)*s)) return 0; for (; *s; s++) if (!(isalnum((unsigned char)*s) || *s == '_')) return 0; return 1; }
+static char *mk_makeflags_value(void);
+/* the environment of a command: what make got, with the variables it exports */
+static char **mk_child_env(void)
+{
+    struct mk_words e = { 0 };
+    char **ep;
+    int i;
+    for (ep = mk_initial_env; ep && *ep; ep++) {
+        char *eq = strchr(*ep, '=');
+        size_t l = eq ? (size_t)(eq - *ep) : strlen(*ep);
+        struct mk_var *v = eq ? mk_vt_find(&mk_globals, *ep, l) : NULL;
+        if (v) continue;   /* make has it: decided below */
+        if (!strncmp(*ep, "MAKEFLAGS=", 10) || !strncmp(*ep, "MAKELEVEL=", 10)) continue;
+        mk_w_add(&e, mk_xstrdup(*ep));
+    }
+    for (i = 0; i < 256; i++) {
+        struct mk_var *v;
+        for (v = mk_globals.b[i]; v; v = v->next) {
+            int ex = v->exported;
+            char *val;
+            struct mk_buf b = { 0 };
+            if (ex < 0) ex = v->origin == mk_O_ENV || v->origin == mk_O_ENV_OVERRIDE || v->origin == mk_O_CMDLINE || (mk_export_all && v->origin != mk_O_DEFAULT && v->origin != mk_O_AUTOMATIC);
+            if (!ex || !mk_valid_env_name(v->name) || !strcmp(v->name, "MAKEFLAGS") || !strcmp(v->name, "MAKELEVEL")) continue;
+            if (!strcmp(v->name, "SHELL") && v->origin != mk_O_ENV) continue;
+            val = mk_var_value(v->name);
+            mk_b_adds(&b, v->name); mk_b_addc(&b, '='); mk_b_adds(&b, val);
+            mk_w_add(&e, mk_b_take(&b));
+            free(val);
+        }
+    }
+    {
+        char lvl[32], *mf = mk_makeflags_value(), *s;
+        sprintf(lvl, "MAKELEVEL=%d", mk_makelevel + 1);
+        mk_w_add(&e, mk_xstrdup(lvl));
+        s = mk_xmalloc(strlen(mf) + 11);
+        sprintf(s, "MAKEFLAGS=%s", mf);
+        mk_w_add(&e, s);
+        free(mf);
+    }
+    if (!e.v) mk_w_add(&e, NULL), e.n = 0;
+    return e.v;
+}
+static void mk_free_env(char **e) { int i; for (i = 0; e[i]; i++) free(e[i]); free(e); }
+
+static char *mk_shell_output(const char *mk_cmd, int *status)
+{
+    int p[2], st;
+    pid_t pid;
+    struct mk_buf b = { 0 };
+    char tmp[4096], **env;
+    ssize_t n;
+    *status = 127;
+    if (pipe(p) < 0) return mk_xstrdup("");
+    env = mk_child_env();
+    fflush(stdout); fflush(stderr);
+    pid = fork();
+    if (pid == 0) {
+        char *av[] = { mk_shell_path, "-c", (char *)mk_cmd, NULL };
+        close(p[0]);
+        if (p[1] != 1) { dup2(p[1], 1); close(p[1]); }
+        execve(mk_shell_path, av, env);
+        _exit(127);
+    }
+    close(p[1]);
+    mk_free_env(env);
+    while ((n = read(p[0], tmp, sizeof tmp)) > 0 || (n < 0 && errno == EINTR)) if (n > 0) mk_b_addn(&b, tmp, n);
+    close(p[0]);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) ;
+    *status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    {
+        char *s = mk_b_str(&b);
+        size_t i, l = b.n;
+        if (l && s[l - 1] == '\n') { l--; if (l && s[l - 1] == '\r') l--; }
+        s[l] = 0;
+        for (i = 0; i < l; i++) if (s[i] == '\n') s[i] = ' ';
+        return s;
+    }
+}
+
+/* ---- implicit rules ---- */
+
+static int mk_ought_to_exist(const char *name)
+{
+    struct mk_target *t = mk_target_find(name);
+    return mk_file_exists(name) || (t && (t->is_target || t->mentioned));
+}
+static char *mk_subst_stem(const char *pat, const char *stem, size_t sl)
+{
+    const char *pc = strchr(pat, '%');
+    struct mk_buf b = { 0 };
+    if (!pc) return mk_xstrdup(pat);
+    mk_b_addn(&b, pat, pc - pat); mk_b_addn(&b, stem, sl); mk_b_adds(&b, pc + 1);
+    return mk_b_take(&b);
+}
+static int mk_can_make(const char *name, int depth);
+static struct mk_prule *mk_find_prule(const char *name, int depth, const char **stem, size_t *sl)
+{
+    int pass, i;
+    for (pass = 0; pass < 2; pass++) {
+        struct mk_prule *best = NULL;
+        const char *bs = NULL;
+        size_t bl = 0;
+        for (i = 0; i < mk_nprules; i++) {
+            struct mk_prule *p = &mk_prules[i];
+            const char *s;
+            size_t l;
+            int k, ok = 1;
+            if (!p->mk_recipe || !p->mk_recipe->n) continue;
+            if (depth > 0 && !strcmp(p->mk_target, "%")) continue;   /* match-anything rules make no intermediates */
+            if (!mk_pmatch(p->mk_target, strlen(p->mk_target), name, strlen(name), &s, &l)) continue;
+            if (!l && strchr(p->mk_target, '%')) continue;
+            for (k = 0; k < p->prereqs.n && ok; k++) {
+                char *pn = mk_subst_stem(p->prereqs.v[k], s, l);
+                if (!mk_ought_to_exist(pn)) ok = pass == 1 && depth < 3 && mk_can_make(pn, depth + 1);
+                free(pn);
+            }
+            if (!ok) continue;
+            if (!best || l < bl) { best = p; bs = s; bl = l; }
+        }
+        if (best) { *stem = bs; *sl = bl; return best; }
+    }
+    return NULL;
+}
+static int mk_can_make(const char *name, int depth)
+{
+    const char *s;
+    size_t l;
+    struct mk_target *t = mk_target_find(name);
+    if (t && t->mk_recipe && t->mk_recipe->n) return 1;
+    return mk_find_prule(name, depth, &s, &l) != NULL;
+}
+
+static struct mk_target *mk_default_target;
+static void mk_resolve(struct mk_target *t)
+{
+    struct mk_dep **tail;
+    struct mk_dep *d;
+    if (t->resolved) return;
+    t->resolved = 1;
+    mk_restat(t);
+    tail = &t->alldeps;
+    {   /* the prerequisites of the rule that has the recipe come first */
+        int pass;
+        for (pass = 0; pass < 2; pass++)
+            for (d = t->deps; d; d = d->next) {
+                struct mk_dep *n;
+                if ((d->rule == t->recipe_rule && t->recipe_rule) != (pass == 0)) continue;
+                n = mk_xmalloc(sizeof *n); *n = *d; n->next = NULL; *tail = n; tail = &n->next;
+            }
+    }
+    if (t->mk_recipe && t->mk_recipe->n) { t->use = t->mk_recipe; return; }
+    if (!t->phony) {
+        const char *s;
+        size_t l;
+        struct mk_prule *p = mk_find_prule(t->name, 0, &s, &l);
+        if (p) {
+            int k;
+            struct mk_dep *imp = NULL, **it = &imp;
+            t->use = p->mk_recipe;
+            t->stem = mk_xstrndup(s, l);
+            t->implicit = 1;
+            /* the implicit prerequisites come first: $< is the first of them */
+            for (k = 0; k < p->prereqs.n; k++) {
+                char *pn = mk_subst_stem(p->prereqs.v[k], s, l);
+                struct mk_dep *n = mk_xmalloc(sizeof *n);
+                n->t = mk_target_get(pn); n->order_only = 0; n->next = NULL;
+                if (!n->t->is_target && !n->t->mentioned && !mk_file_exists(pn) && !n->t->resolved) n->t->intermediate = 1;
+                n->t->mentioned = 1;
+                *it = n; it = &n->next;
+                free(pn);
+            }
+            for (k = 0; k < p->orderonly.n; k++) {
+                char *pn = mk_subst_stem(p->orderonly.v[k], s, l);
+                struct mk_dep *n = mk_xmalloc(sizeof *n);
+                n->t = mk_target_get(pn); n->order_only = 1; n->next = NULL;
+                *it = n; it = &n->next;
+                free(pn);
+            }
+            *it = t->alldeps;
+            t->alldeps = imp;
+            return;
+        }
+    }
+    if (t->mk_recipe) t->use = t->mk_recipe;
+    else if (mk_default_target && mk_default_target->mk_recipe && mk_default_target->mk_recipe->n && !t->is_target && !t->exists) t->use = mk_default_target->mk_recipe;
+}
+
+/* ---- jobs ---- */
+
+struct mk_job { pid_t pid; struct mk_target *t; struct timespec before; int existed; };
+static struct mk_job *mk_jobs;
+static int mk_njobs;
+
+struct mk_cmd { char *text; int silent, ignore, force; const char *file; int line; };
+
+static void mk_set_auto(struct mk_vtab *t, const char *n, const char *v) { mk_set_var(t, n, v, mk_F_SIMPLE, mk_O_AUTOMATIC); }
+static void mk_auto_vars(struct mk_target *t, struct mk_vtab *av)
+{
+    struct mk_buf all = { 0 }, plus = { 0 }, newer = { 0 }, oo = { 0 };
+    struct mk_dep *d;
+    const char *first = "";
+    for (d = t->alldeps; d; d = d->next) {
+        if (d->order_only) { if (oo.n) mk_b_addc(&oo, ' '); mk_b_adds(&oo, d->t->name); continue; }
+        if (!*first) first = d->t->name;
+        if (plus.n) mk_b_addc(&plus, ' ');
+        mk_b_adds(&plus, d->t->name);
+        {   /* $^ and $? without repeats */
+            struct mk_dep *e;
+            int seen = 0;
+            for (e = t->alldeps; e != d; e = e->next) if (!e->order_only && e->t == d->t) seen = 1;
+            if (seen) continue;
+            if (all.n) mk_b_addc(&all, ' ');
+            mk_b_adds(&all, d->t->name);
+        }
+        if (!t->exists || d->t->remade || mk_ts_newer(d->t->mtime, t->mtime)) { if (newer.n) mk_b_addc(&newer, ' '); mk_b_adds(&newer, d->t->name); }
+    }
+    mk_set_auto(av, "@", t->name);
+    mk_set_auto(av, "<", first);
+    mk_set_auto(av, "^", mk_b_str(&all));
+    mk_set_auto(av, "+", mk_b_str(&plus));
+    mk_set_auto(av, "?", mk_b_str(&newer));
+    mk_set_auto(av, "|", mk_b_str(&oo));
+    if (t->stem) mk_set_auto(av, "*", t->stem);
+    else {
+        /* an explicit rule: the name less a known suffix */
+        const char *dot = strrchr(t->name, '.');
+        int i, found = 0;
+        if (dot) for (i = 0; i < mk_suffixes.n; i++) if (!strcmp(mk_suffixes.v[i], dot)) found = 1;
+        if (found) { char *s = mk_xstrndup(t->name, dot - t->name); mk_set_auto(av, "*", s); free(s); }
+        else mk_set_auto(av, "*", "");
+    }
+    free(all.s); free(plus.s); free(newer.s); free(oo.s);
+}
+/* the target-specific variables of t, in a table of their own */
+static void mk_target_vars(struct mk_target *t, struct mk_vtab *tv)
+{
+    int i;
+    for (i = 0; i < t->ntvars; i++) {
+        struct mk_tvar *v = &t->tvars[i];
+        struct mk_var *g = mk_vt_find(&mk_globals, v->name, strlen(v->name));
+        struct mk_var *n;
+        if (g && g->origin == mk_O_CMDLINE && !v->override_) continue;
+        if (v->op == '?' && (g || mk_vt_find(tv, v->name, strlen(v->name)))) continue;
+        if (v->op == '+') {
+            struct mk_var *own = mk_vt_find(tv, v->name, strlen(v->name));
+            if (own) {
+                struct mk_buf b = { 0 };
+                mk_b_adds(&b, own->value);
+                if (*own->value && *v->value) mk_b_addc(&b, ' ');
+                mk_b_adds(&b, v->value);
+                free(own->value); own->value = mk_b_take(&b);
+                continue;
+            }
+            n = mk_vt_make(tv, v->name, strlen(v->name));
+            free(n->value); n->value = mk_xstrdup(v->value);
+            n->flavor = g ? g->flavor : mk_F_RECURSIVE; n->origin = mk_O_FILE; n->append = 1;
+            continue;
+        }
+        n = mk_vt_make(tv, v->name, strlen(v->name));
+        free(n->value); n->value = mk_xstrdup(v->value);
+        n->flavor = v->op == ':' ? mk_F_SIMPLE : mk_F_RECURSIVE; n->origin = mk_O_FILE; n->append = 0;
+        if (v->op == '!') { int st; char *o = mk_shell_output(v->value, &st); free(n->value); n->value = o; }
+    }
+}
+
+static const char *mk_sig_desc(int s)
+{
+    switch (s) {
+    case SIGINT: return "Interrupt"; case SIGTERM: return "Terminated"; case SIGKILL: return "Killed"; case SIGSEGV: return "Segmentation fault";
+    case SIGABRT: return "Aborted"; case SIGPIPE: return "Broken pipe"; case SIGHUP: return "Hangup"; case SIGBUS: return "Bus error"; case SIGFPE: return "Floating point exception";
+    }
+    return "Signal";
+}
+
+static void mk_start_job(struct mk_target *t)
+{
+    struct mk_vtab av, tv;
+    struct mk_scope s1, s2;
+    struct mk_cmd *cmds;
+    int n = t->use->n, i, any_real = 0, nc = 0;
+    char **env;
+    pid_t pid;
+    memset(&av, 0, sizeof av); memset(&tv, 0, sizeof tv);
+    mk_auto_vars(t, &av);
+    mk_target_vars(t, &tv);
+    s2.up = NULL; s2.t = &tv;
+    s1.up = &s2; s1.t = &av;
+    mk_scope = &s1;
+    cmds = NULL;
+    for (i = 0; i < n; i++) {
+        struct mk_rline *rl = &t->use->v[i];
+        char *e, *p;
+        int sil = 0, ign = 0, frc = 0;
+        mk_cur_file = rl->file; mk_cur_line = rl->line;
+        frc = strstr(rl->text, "$(MAKE)") || strstr(rl->text, "${MAKE}");
+        e = mk_expand(rl->text);
+        for (p = e;; p++) {
+            if (*p == '@') sil = 1;
+            else if (*p == '-') ign = 1;
+            else if (*p == '+') frc = 1;
+            else if (*p != ' ' && *p != '\t') break;
+        }
+        for (;;) {
+            /* a newline not after a backslash starts another command */
+            char *nl = p;
+            while ((nl = strchr(nl, '\n')) && nl > p && nl[-1] == '\\') nl++;
+            cmds = mk_xrealloc(cmds, (nc + 1) * sizeof *cmds);
+            cmds[nc].text = nl ? mk_xstrndup(p, nl - p) : mk_xstrdup(p);
+            cmds[nc].silent = sil || mk_silent_flag || mk_all_silent || t->silent;
+            cmds[nc].ignore = ign || mk_ignore_flag || mk_all_ignore || t->ignore;
+            cmds[nc].force = frc;
+            cmds[nc].file = rl->file; cmds[nc].line = rl->line;
+            nc++;
+            if (!mk_dry_run || frc) any_real = 1;
+            if (!nl) break;
+            for (p = nl + 1;; p++) {
+                if (*p == '@') sil = 1;
+                else if (*p == '-') ign = 1;
+                else if (*p == '+') frc = 1;
+                else if (*p != ' ' && *p != '\t') break;
+            }
+        }
+        free(e);
+    }
+    n = nc;
+    env = mk_child_env();
+    mk_scope = NULL;
+    t->ran = 1;
+    if (!any_real) {
+        /* -n: only say them */
+        for (i = 0; i < n; i++) if (*cmds[i].text) printf("%s\n", cmds[i].text);
+        fflush(stdout);
+        t->state = mk_S_DONE; t->remade = 1;
+        for (i = 0; i < n; i++) free(cmds[i].text);
+        free(cmds); mk_free_env(env);
+        return;
+    }
+    fflush(stdout); fflush(stderr);
+    pid = fork();
+    if (pid < 0) mk_fatal_at(NULL, 0, "fork: %s", strerror(errno));
+    if (pid == 0) {
+        for (i = 0; i < n; i++) {
+            int st;
+            pid_t c;
+            const char *txt = cmds[i].text;
+            if (!*txt) continue;
+            if (!cmds[i].silent || mk_dry_run) { printf("%s\n", txt); fflush(stdout); }
+            if (mk_dry_run && !cmds[i].force) continue;
+            c = fork();
+            if (c == 0) {
+                char *av2[] = { mk_shell_path, mk_shell_flags, (char *)txt, NULL };
+                signal(SIGINT, SIG_DFL);
+                execve(mk_shell_path, av2, env);
+                fprintf(stderr, "%s: %s: %s\n", mk_pfx(), mk_shell_path, strerror(errno));
+                _exit(127);
+            }
+            while (waitpid(c, &st, 0) < 0 && errno == EINTR) ;
+            if (WIFEXITED(st) && WEXITSTATUS(st) == 0) continue;
+            fflush(stdout);
+            if (WIFSIGNALED(st)) {
+                fprintf(stderr, "%s: *** [%s:%d: %s] %s\n", mk_pfx(), cmds[i].file, cmds[i].line, t->name, mk_sig_desc(WTERMSIG(st)));
+                _exit(3);
+            }
+            if (cmds[i].ignore) { fprintf(stderr, "%s: [%s:%d: %s] Error %d (ignored)\n", mk_pfx(), cmds[i].file, cmds[i].line, t->name, WEXITSTATUS(st)); continue; }
+            fprintf(stderr, "%s: *** [%s:%d: %s] Error %d\n", mk_pfx(), cmds[i].file, cmds[i].line, t->name, WEXITSTATUS(st));
+            _exit(2);
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    mk_jobs = mk_xrealloc(mk_jobs, (mk_njobs + 1) * sizeof *mk_jobs);
+    mk_jobs[mk_njobs].pid = pid; mk_jobs[mk_njobs].t = t; mk_jobs[mk_njobs].before = t->mtime; mk_jobs[mk_njobs].existed = t->exists;
+    mk_njobs++;
+    mk_jobs_running++;
+    t->state = mk_S_RUNNING;
+    for (i = 0; i < n; i++) free(cmds[i].text);
+    free(cmds); mk_free_env(env);
+}
+
+static void mk_job_done(int k, int st)
+{
+    struct mk_job j = mk_jobs[k];
+    struct mk_target *t = j.t;
+    mk_jobs[k] = mk_jobs[--mk_njobs];
+    mk_jobs_running--;
+    mk_restat(t);
+    t->remade = 1;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) { t->state = mk_S_DONE; return; }
+    t->state = mk_S_FAILED;
+    mk_any_error = 1;
+    if ((mk_delete_on_error || (WIFEXITED(st) && WEXITSTATUS(st) == 3)) && !t->phony && !t->precious && t->exists && (!j.existed || mk_ts_newer(t->mtime, j.before))) {
+        fprintf(stderr, "%s: *** Deleting file '%s'\n", mk_pfx(), t->name);
+        unlink(t->name);
+    }
+    if (!mk_keep_going) {
+        if (!mk_stop_starting && mk_jobs_running) fprintf(stderr, "%s: *** Waiting for unfinished jobs....\n", mk_pfx());
+        mk_stop_starting = 1;
+    }
+}
+static void mk_wait_one(void)
+{
+    int st, k;
+    pid_t pid = waitpid(-1, &st, 0);
+    if (pid < 0) return;
+    for (k = 0; k < mk_njobs; k++) if (mk_jobs[k].pid == pid) { mk_job_done(k, st); return; }
+}
+
+/* ---- deciding ---- */
+
+static int mk_consider(struct mk_target *t, struct mk_target *parent)
+{
+    struct mk_dep *d;
+    int pending = 0, failed = 0, need;
+    if (t->state == mk_S_DONE || t->state == mk_S_FAILED || t->state == mk_S_RUNNING) return t->state;
+    if (t->state == mk_S_VISITING) {
+        if (parent && !parent->failed_dep) { fprintf(stderr, "%s: Circular %s <- %s dependency dropped.\n", mk_pfx(), parent->name, t->name); parent->failed_dep = 2; }
+        return mk_S_DONE;
+    }
+    mk_resolve(t);
+    if (!t->use && !t->is_target && !t->alldeps && !t->exists && !t->phony) {
+        fflush(stdout);
+        if (mk_keep_going) {
+            if (parent) fprintf(stderr, "%s: *** No rule to make target '%s', needed by '%s'.\n", mk_pfx(), t->name, parent->name);
+            else fprintf(stderr, "%s: *** No rule to make target '%s'.\n", mk_pfx(), t->name);
+            mk_any_error = 1;
+            t->state = mk_S_FAILED;
+            return mk_S_FAILED;
+        }
+        while (mk_jobs_running) mk_wait_one();
+        if (parent) mk_fatal_at(NULL, 0, "No rule to make target '%s', needed by '%s'", t->name, parent->name);
+        mk_fatal_at(NULL, 0, "No rule to make target '%s'", t->name);
+    }
+    t->state = mk_S_VISITING;
+    for (d = t->alldeps; d; d = d->next) {
+        int s = mk_consider(d->t, t);
+        if (s == mk_S_FAILED) { failed = 1; if (!mk_keep_going) break; }
+        else if (s != mk_S_DONE) pending = 1;
+        if (mk_stop_starting && !mk_keep_going) { pending = 1; }
+    }
+    t->state = mk_S_READY;
+    if (failed) { t->state = mk_S_FAILED; return mk_S_FAILED; }
+    if (pending) return mk_S_READY;
+    need = mk_always_make || t->phony || !t->exists;
+    for (d = t->alldeps; d && !need; d = d->next) {
+        if (d->order_only) continue;
+        if (d->t->remade && (!d->t->exists || mk_ts_newer(d->t->mtime, t->mtime) || !t->exists)) need = 1;
+        else if (d->t->exists && mk_ts_newer(d->t->mtime, t->mtime)) need = 1;
+        else if (!d->t->exists && d->t->remade) need = 1;
+    }
+    if (!need) { t->state = mk_S_DONE; return mk_S_DONE; }
+    if (mk_question) { mk_any_error = 1; t->state = mk_S_DONE; t->remade = 1; return mk_S_DONE; }
+    if (!t->use || !t->use->n) {   /* nothing to run: it counts as made, so what needs it is made too */
+        t->state = mk_S_DONE;
+        t->remade = 1;
+        return mk_S_DONE;
+    }
+    if (mk_touch_flag && !t->phony) {
+        int fd;
+        printf("touch %s\n", t->name);
+        fd = open(t->name, O_WRONLY | O_CREAT, 0666);
+        if (fd >= 0) { utimensat(-1, t->name, NULL, 0); close(fd); }
+        mk_restat(t); t->remade = 1; t->state = mk_S_DONE; t->ran = 1;
+        return mk_S_DONE;
+    }
+    if (mk_stop_starting) return mk_S_READY;
+    if (mk_jobs_running >= mk_jobs_max || (mk_not_parallel && mk_jobs_running)) return mk_S_READY;
+    mk_start_job(t);
+    return t->state;
+}
+static int mk_ran_under(struct mk_target *t, int depth)
+{
+    struct mk_dep *d;
+    if (t->ran) return 1;
+    if (depth > 200) return 0;
+    for (d = t->alldeps; d; d = d->next) if (mk_ran_under(d->t, depth + 1)) return 1;
+    return 0;
+}
+
+/* make the goals; quiet: no "up to date" talk (for included makefiles) */
+static void mk_make_goals(struct mk_words *goals, int quiet)
+{
+    int i, *told = mk_xmalloc((goals->n + 1) * sizeof *told);
+    memset(told, 0, (goals->n + 1) * sizeof *told);
+    for (;;) {
+        int all = 1;
+        for (i = 0; i < goals->n; i++) {
+            struct mk_target *g = mk_target_get(goals->v[i]);
+            int s = mk_consider(g, NULL);
+            if (s == mk_S_DONE || s == mk_S_FAILED) {
+                if (!told[i] && !quiet) {
+                    told[i] = 1;
+                    if (s == mk_S_DONE && !mk_ran_under(g, 0) && !mk_question) {
+                        if (g->use && g->use->n && !g->phony) printf("%s: '%s' is up to date.\n", mk_pfx(), g->name);
+                        else printf("%s: Nothing to be done for '%s'.\n", mk_pfx(), g->name);
+                        fflush(stdout);
+                    }
+                    if (s == mk_S_FAILED && mk_keep_going) { fflush(stdout); fprintf(stderr, "%s: Target '%s' not remade because of errors.\n", mk_pfx(), g->name); }
+                }
+                continue;
+            }
+            all = 0;
+            if (mk_stop_starting && !mk_keep_going) break;
+        }
+        if (all && !mk_jobs_running) break;
+        if (!mk_jobs_running) break;
+        mk_wait_one();
+    }
+    while (mk_jobs_running) mk_wait_one();
+    free(told);
+    {   /* intermediate files made on the way go again */
+        struct mk_buf rm = { 0 };
+        int i2;
+        for (i2 = 0; i2 < 1024; i2++) {
+            struct mk_target *t;
+            for (t = mk_ttab[i2]; t; t = t->hnext)
+                if (t->intermediate && t->remade && t->exists && !t->precious && !mk_dry_run) {
+                    if (rm.n) mk_b_addc(&rm, ' ');
+                    mk_b_adds(&rm, t->name);
+                    unlink(t->name);
+                }
+        }
+        if (rm.n && !mk_silent_flag) { printf("rm %s\n", rm.s); fflush(stdout); }
+        free(rm.s);
+    }
+}
+
+/* ---- built in ---- */
+
+static void mk_builtin_vars(void)
+{
+    static const char *const v[] = {
+        "CC", "cc", "CXX", "c++", "CPP", "$(CC) -E", "AR", "ar", "ARFLAGS", "-rv", "AS", "as", "RM", "rm -f", "LEX", "lex", "YACC", "yacc",
+        "LD", "ld", "OUTPUT_OPTION", "-o $@", "COMPILE.c", "$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c",
+        "LINK.c", "$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)", "LINK.o", "$(CC) $(LDFLAGS) $(TARGET_ARCH)",
+        "COMPILE.cc", "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c", "LINK.cc", "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
+        "COMPILE.cpp", "$(COMPILE.cc)", "LINK.cpp", "$(LINK.cc)", "COMPILE.s", "$(AS) $(ASFLAGS) $(TARGET_MACH)",
+        "COMPILE.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_MACH) -c", "PREPROCESS.S", "$(CC) -E $(CPPFLAGS)",
+        "LINK.s", "$(CC) $(ASFLAGS) $(LDFLAGS) $(TARGET_MACH)", "LINK.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_MACH)",
+        "YACC.y", "$(YACC) $(YFLAGS)", "LEX.l", "$(LEX) $(LFLAGS) -t", NULL };
+    int i;
+    for (i = 0; v[i]; i += 2) mk_set_var(&mk_globals, v[i], v[i + 1], mk_F_RECURSIVE, mk_O_DEFAULT);
+}
+static void mk_builtin_rules(void)
+{
+    static const char *const r[] = {
+        "%.o", "%.c", "$(COMPILE.c) $(OUTPUT_OPTION) $<",
+        "%.o", "%.cc", "$(COMPILE.cc) $(OUTPUT_OPTION) $<",
+        "%.o", "%.cpp", "$(COMPILE.cpp) $(OUTPUT_OPTION) $<",
+        "%.o", "%.C", "$(COMPILE.cc) $(OUTPUT_OPTION) $<",
+        "%.o", "%.s", "$(COMPILE.s) -o $@ $<",
+        "%.o", "%.S", "$(COMPILE.S) -o $@ $<",
+        "%", "%.o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@",
+        "%", "%.c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@",
+        "%", "%.cc", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@",
+        "%", "%.cpp", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@",
+        "%", "%.sh", "cat $< >$@\n\tchmod a+x $@",
+        "%.c", "%.y", "$(YACC.y) $<\n\tmv -f y.tab.c $@",
+        "%.c", "%.l", "@$(RM) $@\n\t$(LEX.l) $< > $@",
+        NULL };
+    int i;
+    for (i = 0; r[i]; i += 3) {
+        struct mk_words pre = { 0 }, oo = { 0 };
+        struct mk_recipe *rc = mk_recipe_new("(built-in)", 0);
+        const char *s = r[i + 2], *nl;
+        while ((nl = strstr(s, "\n\t"))) { char *l = mk_xstrndup(s, nl - s); mk_recipe_add(rc, l, "(built-in)", 0); free(l); s = nl + 2; }
+        mk_recipe_add(rc, s, "(built-in)", 0);
+        mk_w_add(&pre, mk_xstrdup(r[i + 1]));
+        /* a rule of the makefile for the same pattern wins */
+        {
+            int k, have = 0;
+            for (k = 0; k < mk_nprules; k++) if (!strcmp(mk_prules[k].mk_target, r[i]) && mk_prules[k].prereqs.n == 1 && !strcmp(mk_prules[k].prereqs.v[0], r[i + 1])) have = 1;
+            if (have) { mk_w_free(&pre); continue; }
+        }
+        mk_prules = mk_xrealloc(mk_prules, (mk_nprules + 1) * sizeof *mk_prules);
+        mk_prules[mk_nprules].mk_target = mk_xstrdup(r[i]);
+        mk_prules[mk_nprules].prereqs = pre;
+        mk_prules[mk_nprules].orderonly = oo;
+        mk_prules[mk_nprules].mk_recipe = rc;
+        mk_prules[mk_nprules].builtin = 1;
+        mk_nprules++;
+    }
+}
+static const char *const default_suffixes = ".out .a .ln .o .c .cc .C .cpp .p .f .F .m .r .y .l .ym .yl .s .S .mod .sym .def .h .info .dvi .tex .texinfo .texi .txinfo .w .ch .web .sh .elc .el";
+
+/* .c.o: becomes %.o: %.c, .c: becomes %: %.c */
+static void mk_convert_suffix_rules(void)
+{
+    int i;
+    for (i = 0; i < 1024; i++) {
+        struct mk_target *t;
+        for (t = mk_ttab[i]; t; t = t->hnext) {
+            int a, b;
+            if (!t->is_target || t->name[0] != '.' || t->deps) continue;
+            for (a = 0; a < mk_suffixes.n; a++) {
+                size_t la = strlen(mk_suffixes.v[a]);
+                if (strncmp(t->name, mk_suffixes.v[a], la)) continue;
+                if (!t->name[la]) {
+                    struct mk_words pre = { 0 }, oo = { 0 };
+                    char *p = mk_xmalloc(la + 2);
+                    sprintf(p, "%%%s", mk_suffixes.v[a]);
+                    mk_w_add(&pre, p);
+                    mk_add_prule("%", &pre, &oo, t->mk_recipe ? t->mk_recipe : mk_recipe_new("", 0), 0);
+                    t->is_target = 0;
+                    break;
+                }
+                for (b = 0; b < mk_suffixes.n; b++) {
+                    if (strcmp(t->name + la, mk_suffixes.v[b])) continue;
+                    {
+                        struct mk_words pre = { 0 }, oo = { 0 };
+                        char *tp = mk_xmalloc(strlen(mk_suffixes.v[b]) + 2), *pp = mk_xmalloc(la + 2);
+                        sprintf(tp, "%%%s", mk_suffixes.v[b]);
+                        sprintf(pp, "%%%s", mk_suffixes.v[a]);
+                        mk_w_add(&pre, pp);
+                        mk_add_prule(tp, &pre, &oo, t->mk_recipe ? t->mk_recipe : mk_recipe_new("", 0), 0);
+                        free(tp);
+                        t->is_target = 0;
+                    }
+                    break;
+                }
+                if (!t->is_target) break;
+            }
+        }
+    }
+}
+
+/* ---- MAKEFLAGS ---- */
+
+static char *mk_makeflags_value(void)
+{
+    struct mk_buf b = { 0 };
+    int i;
+    if (mk_keep_going) mk_b_addc(&b, 'k');
+    if (mk_silent_flag) mk_b_addc(&b, 's');
+    if (mk_dry_run) mk_b_addc(&b, 'n');
+    if (mk_ignore_flag) mk_b_addc(&b, 'i');
+    if (mk_always_make) mk_b_addc(&b, 'B');
+    if (mk_env_overrides) mk_b_addc(&b, 'e');
+    if (mk_no_builtin_rules) mk_b_addc(&b, 'r');
+    if (mk_no_builtin_vars) mk_b_addc(&b, 'R');
+    if (mk_question) mk_b_addc(&b, 'q');
+    if (mk_touch_flag) mk_b_addc(&b, 't');
+    if (mk_cmdline_vars.n) {
+        mk_b_adds(&b, b.n ? " -- " : " -- ");
+        for (i = 0; i < mk_cmdline_vars.n; i++) {
+            const char *s;
+            if (i) mk_b_addc(&b, ' ');
+            for (s = mk_cmdline_vars.v[i]; *s; s++) { if (*s == ' ' || *s == '\\') mk_b_addc(&b, '\\'); mk_b_addc(&b, *s); }
+        }
+    }
+    return mk_b_take(&b);
+}
+
+static int mk_flag_letter(int c)
+{
+    switch (c) {
+    case 'k': mk_keep_going = 1; return 1; case 'S': mk_keep_going = 0; return 1; case 's': mk_silent_flag = 1; return 1;
+    case 'n': mk_dry_run = 1; return 1; case 'i': mk_ignore_flag = 1; return 1; case 'B': mk_always_make = 1; return 1;
+    case 'e': mk_env_overrides = 1; return 1; case 'r': mk_no_builtin_rules = 1; return 1; case 'R': mk_no_builtin_vars = 1; mk_no_builtin_rules = 1; return 1;
+    case 'q': mk_question = 1; return 1; case 't': mk_touch_flag = 1; return 1; case 'w': mk_print_dir = 1; return 1;
+    }
+    return 0;
+}
+static void mk_cmdline_assign(const char *a)
+{
+    const char *ops;
+    int op;
+    char *n, *ns;
+    if (!mk_find_op(a, &ops, &op) || op == 'r') return;
+    n = mk_xstrndup(a, ops - a); ns = mk_strip(n);
+    {
+        struct mk_var *v = mk_vt_find(&mk_globals, ns, strlen(ns));
+        const char *val = ops + mk_op_len(ops, op);
+        if (v && v->origin == mk_O_CMDLINE) { free(v->value); v->value = mk_xstrdup(""); v->origin = mk_O_DEFAULT; }
+        mk_assign(ns, op == 'r' ? '=' : op, val, mk_O_CMDLINE, 0, 1);
+        v = mk_vt_find(&mk_globals, ns, strlen(ns));
+        if (v) { v->origin = mk_O_CMDLINE; v->exported = -1; }
+    }
+    free(n); free(ns);
+}
+/* MAKEFLAGS from a make above: letters, options, then -- VAR=value */
+static void mk_read_makeflags(const char *mf, struct mk_words *vars)
+{
+    struct mk_words w = { 0 };
+    const char *p = mf;
+    int i, after = 0, first = 1;
+    /* split at spaces not escaped */
+    while (*p) {
+        struct mk_buf b = { 0 };
+        while (*p == ' ') p++;
+        if (!*p) break;
+        while (*p && *p != ' ') { if (*p == '\\' && p[1]) p++; mk_b_addc(&b, *p++); }
+        mk_w_add(&w, mk_b_take(&b));
+    }
+    for (i = 0; i < w.n; i++) {
+        const char *a = w.v[i];
+        if (after) { mk_w_add(vars, mk_xstrdup(a)); continue; }
+        if (!strcmp(a, "--")) { after = 1; continue; }
+        if (strchr(a, '=') && a[0] != '-') { mk_w_add(vars, mk_xstrdup(a)); continue; }
+        if (a[0] == '-' && a[1] == '-') { if (!strcmp(a, "--no-print-directory")) mk_print_dir = -1; continue; }
+        if (a[0] == '-') { const char *c; for (c = a + 1; *c; c++) { if (*c == 'j' || *c == 'l') break; mk_flag_letter(*c); } continue; }
+        if (first) { const char *c; for (c = a; *c; c++) mk_flag_letter(*c); }
+        first = 0;
+    }
+    mk_w_free(&w);
+}
+
+static __attribute__((noreturn)) void mk_usage(int st)
+{
+    fprintf(st ? stderr : stdout, "Usage: %s [options] [target] ...\n"
+        "  -B, --always-make          make every target\n"
+        "  -C DIR, --directory=DIR    change to DIR first\n"
+        "  -e, --environment-overrides\n"
+        "  -f FILE, --file=FILE       read FILE as the makefile\n"
+        "  -i, --ignore-errors        -I DIR  look for included makefiles in DIR\n"
+        "  -j [N], --jobs[=N]         N jobs at once; no N, no limit\n"
+        "  -k, --keep-going           go on with what does not depend on what failed\n"
+        "  -n, --just-print, --dry-run    print the recipes, run nothing\n"
+        "  -q, --question             -r, --no-builtin-rules   -R, --no-builtin-variables\n"
+        "  -s, --silent, --quiet      -t, --touch   -w, --print-directory   --no-print-directory\n"
+        "  -v, --version\n", mk_prog);
+    exit(st);
+}
+
+static int t_make(int argc, char **argv)
+{
+    struct mk_words files = { 0 }, goals = { 0 }, dirs = { 0 }, mfvars = { 0 };
+    const char *mf;
+    char *s;
+    int i, no_print = 0;
+    mk_initial_env = environ;
+    {
+        const char *b = strrchr(argv[0], '/');
+        mk_prog = b ? b + 1 : argv[0];
+    }
+    if ((s = getenv("MAKELEVEL"))) mk_makelevel = atoi(s);
+    if ((s = getenv("MAKE_RESTARTS"))) mk_restarts = atoi(s);
+    if (!getcwd(mk_start_dir, sizeof mk_start_dir)) strcpy(mk_start_dir, ".");
+    if ((mf = getenv("MAKEFLAGS"))) mk_read_makeflags(mf, &mfvars);
+    if (mk_print_dir < 0) { no_print = 1; mk_print_dir = 0; }
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] == '-') {
+            const char *eq = strchr(a, '=');
+            size_t l = eq ? (size_t)(eq - a) : strlen(a);
+            const char *val = eq ? eq + 1 : NULL;
+#define mk_LONG(n) (l == strlen(n) && !strncmp(a, n, l))
+            if (!a[2]) { for (i++; i < argc; i++) { if (strchr(argv[i], '=')) mk_w_add(&mk_cmdline_vars, mk_xstrdup(argv[i])); else mk_w_add(&goals, mk_xstrdup(argv[i])); } break; }
+            if (mk_LONG("--file") || mk_LONG("--makefile")) { if (!val && i + 1 < argc) val = argv[++i]; if (!val) mk_usage(2); mk_w_add(&files, mk_xstrdup(val)); }
+            else if (mk_LONG("--directory")) { if (!val && i + 1 < argc) val = argv[++i]; if (!val) mk_usage(2); mk_w_add(&dirs, mk_xstrdup(val)); }
+            else if (mk_LONG("--jobs")) { if (!val && i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) val = argv[++i]; mk_jobs_max = val ? atoi(val) : 9999; if (mk_jobs_max < 1) mk_jobs_max = 1; }
+            else if (mk_LONG("--keep-going")) mk_keep_going = 1;
+            else if (mk_LONG("--silent") || mk_LONG("--quiet")) mk_silent_flag = 1;
+            else if (mk_LONG("--just-print") || mk_LONG("--dry-run") || mk_LONG("--recon")) mk_dry_run = 1;
+            else if (mk_LONG("--always-make")) mk_always_make = 1;
+            else if (mk_LONG("--ignore-errors")) mk_ignore_flag = 1;
+            else if (mk_LONG("--environment-overrides")) mk_env_overrides = 1;
+            else if (mk_LONG("--no-builtin-rules")) mk_no_builtin_rules = 1;
+            else if (mk_LONG("--no-builtin-variables")) mk_no_builtin_vars = mk_no_builtin_rules = 1;
+            else if (mk_LONG("--question")) mk_question = 1;
+            else if (mk_LONG("--touch")) mk_touch_flag = 1;
+            else if (mk_LONG("--print-directory")) mk_print_dir = 1;
+            else if (mk_LONG("--no-print-directory")) no_print = 1;
+            else if (mk_LONG("--include-dir")) { if (!val && i + 1 < argc) val = argv[++i]; if (val) mk_w_add(&mk_include_dirs, mk_xstrdup(val)); }
+            else if (mk_LONG("--version")) { printf("GNU Make 4.4.1 compatible: %s (rifle) %s\n", mk_prog, VERSION); return 0; }
+            else if (mk_LONG("--help")) mk_usage(0);
+            else if (mk_LONG("--warn-undefined-variables") || mk_LONG("--no-keep-going") || mk_LONG("--stop") || mk_LONG("--output-sync") || mk_LONG("--load-average") || mk_LONG("--max-load")) ;
+            else { fprintf(stderr, "%s: unrecognized option '%s'\n", mk_prog, a); mk_usage(2); }
+#undef mk_LONG
+            continue;
+        }
+        if (a[0] == '-' && a[1]) {
+            const char *c;
+            for (c = a + 1; *c; c++) {
+                if (*c == 'f' || *c == 'C' || *c == 'I' || *c == 'o' || *c == 'W') {
+                    const char *val = c[1] ? c + 1 : (i + 1 < argc ? argv[++i] : NULL);
+                    if (!val) { fprintf(stderr, "%s: option requires an argument -- '%c'\n", mk_prog, *c); mk_usage(2); }
+                    if (*c == 'f') mk_w_add(&files, mk_xstrdup(val));
+                    else if (*c == 'C') mk_w_add(&dirs, mk_xstrdup(val));
+                    else if (*c == 'I') mk_w_add(&mk_include_dirs, mk_xstrdup(val));
+                    break;
+                }
+                if (*c == 'j') {
+                    if (isdigit((unsigned char)c[1])) { mk_jobs_max = atoi(c + 1); break; }
+                    if (!c[1] && i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) { mk_jobs_max = atoi(argv[++i]); break; }
+                    mk_jobs_max = 9999;
+                    continue;
+                }
+                if (*c == 'l') { if (!c[1] && i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) i++; break; }
+                if (*c == 'v') { printf("GNU Make 4.4.1 compatible: %s (rifle) %s\n", mk_prog, VERSION); return 0; }
+                if (*c == 'h') mk_usage(0);
+                if (*c == 'O' || *c == 'd' || *c == 'p') continue;
+                if (!mk_flag_letter(*c)) { fprintf(stderr, "%s: invalid option -- '%c'\n", mk_prog, *c); mk_usage(2); }
+            }
+            continue;
+        }
+        if (strchr(a, '=') && (isalpha((unsigned char)a[0]) || a[0] == '_' || a[0] == '.' || a[0] == '$')) { mk_w_add(&mk_cmdline_vars, mk_xstrdup(a)); continue; }
+        mk_w_add(&goals, mk_xstrdup(a));
+    }
+    if (mk_jobs_max < 1) mk_jobs_max = 1;
+    for (i = 0; i < dirs.n; i++) if (chdir(dirs.v[i]) < 0) { fprintf(stderr, "%s: *** %s: %s.  Stop.\n", mk_prog, dirs.v[i], strerror(errno)); return 2; }
+    if ((dirs.n || mk_makelevel > 0) && !no_print && !mk_silent_flag) mk_print_dir = 1;
+    if (no_print) mk_print_dir = 0;
+    if (!getcwd(mk_made_dir, sizeof mk_made_dir)) strcpy(mk_made_dir, ".");
+    if (mk_print_dir) { printf("%s: Entering directory '%s'\n", mk_pfx(), mk_made_dir); fflush(stdout); }
+
+    /* the variables: built in, the environment, the command line */
+    if (!mk_no_builtin_vars) mk_builtin_vars();
+    {
+        char **ep;
+        for (ep = environ; ep && *ep; ep++) {
+            char *eq = strchr(*ep, '=');
+            if (!eq || eq == *ep) continue;
+            if (!strncmp(*ep, "SHELL=", 6) || !strncmp(*ep, "MAKEFLAGS=", 10) || !strncmp(*ep, "MAKELEVEL=", 10) || !strncmp(*ep, "MAKE_RESTARTS=", 14)) continue;
+            {
+                char *n = mk_xstrndup(*ep, eq - *ep);
+                mk_set_var(&mk_globals, n, eq + 1, mk_F_RECURSIVE, mk_env_overrides ? mk_O_ENV_OVERRIDE : mk_O_ENV);
+                free(n);
+            }
+        }
+    }
+    mk_set_var(&mk_globals, "MAKE", argv[0], mk_F_RECURSIVE, mk_O_DEFAULT);
+    mk_set_var(&mk_globals, "MAKE_COMMAND", argv[0], mk_F_RECURSIVE, mk_O_DEFAULT);
+    mk_set_var(&mk_globals, "MAKE_VERSION", "4.4.1", mk_F_SIMPLE, mk_O_DEFAULT);
+    mk_set_var(&mk_globals, "CURDIR", mk_made_dir, mk_F_SIMPLE, mk_O_FILE);
+    mk_set_var(&mk_globals, "SHELL", "/bin/sh", mk_F_RECURSIVE, mk_O_DEFAULT);
+    mk_set_var(&mk_globals, ".SHELLFLAGS", "-c", mk_F_RECURSIVE, mk_O_DEFAULT);
+    mk_set_var(&mk_globals, ".DEFAULT_GOAL", "", mk_F_RECURSIVE, mk_O_FILE);
+    { char lvl[16]; sprintf(lvl, "%d", mk_makelevel); mk_set_var(&mk_globals, "MAKELEVEL", lvl, mk_F_SIMPLE, mk_O_ENV); }
+    {
+        struct mk_buf b = { 0 };
+        mk_join_words(&b, &goals);
+        mk_set_var(&mk_globals, "MAKECMDGOALS", mk_b_str(&b), mk_F_SIMPLE, mk_O_DEFAULT);
+        free(b.s);
+    }
+    mk_w_split(&mk_suffixes, default_suffixes);
+    for (i = 0; i < mfvars.n; i++) {
+        int k, dup = 0;
+        for (k = 0; k < mk_cmdline_vars.n; k++) { size_t l = strcspn(mfvars.v[i], ":+?!="); if (!strncmp(mk_cmdline_vars.v[k], mfvars.v[i], l) && strchr(":+?!=", mk_cmdline_vars.v[k][l])) dup = 1; }
+        if (!dup) { struct mk_words t = mk_cmdline_vars; (void)t; }
+        if (!dup) { mk_w_add(&mk_cmdline_vars, mk_xstrdup(mfvars.v[i])); }
+    }
+    for (i = 0; i < mk_cmdline_vars.n; i++) mk_cmdline_assign(mk_cmdline_vars.v[i]);
+    {
+        char *mfv = mk_makeflags_value();
+        mk_set_var(&mk_globals, "MAKEFLAGS", mfv, mk_F_RECURSIVE, mk_O_FILE);
+        free(mfv);
+    }
+
+    /* the makefiles */
+    if (files.n) {
+        for (i = 0; i < files.n; i++) {
+            const char *f = files.v[i];
+            if (!strcmp(f, "-")) {
+                struct mk_buf b = { 0 };
+                char tmp[4096];
+                ssize_t n;
+                while ((n = read(0, tmp, sizeof tmp)) > 0) mk_b_addn(&b, tmp, n);
+                mk_read_buf("-", mk_b_str(&b), b.n);
+                continue;
+            }
+            if (!mk_file_exists(f)) {
+                fprintf(stderr, "%s: %s: %s\n", mk_prog, f, strerror(ENOENT));
+                mk_cur_file = NULL;
+                mk_fatal_at(NULL, 0, "No rule to make target '%s'", f);
+            }
+            mk_read_file(f, 1, 0);
+        }
+    } else {
+        static const char *const names[] = { "GNUmakefile", "makefile", "Makefile", NULL };
+        for (i = 0; names[i]; i++) if (mk_file_exists(names[i])) { mk_read_file(names[i], 1, 0); break; }
+        if (!names[i] && !goals.n) { fflush(stdout); fprintf(stderr, "%s: *** No targets specified and no makefile found.  Stop.\n", mk_pfx()); mk_at_exit_dir(); return 2; }
+    }
+    mk_cur_file = NULL; mk_cur_line = 0;
+    {
+        struct mk_var *v = mk_vt_find(&mk_globals, "SHELL", 5);
+        if (v && v->origin == mk_O_FILE) { char *sh = mk_var_value("SHELL"); mk_shell_path = sh; }
+    }
+    {
+        char *f = mk_var_value(".SHELLFLAGS"), *fs = mk_strip(f);
+        if (*fs) mk_shell_flags = fs; else free(fs);
+        free(f);
+    }
+    mk_convert_suffix_rules();
+    if (!mk_no_builtin_rules) mk_builtin_rules();
+    mk_default_target = mk_target_find(".DEFAULT");
+
+    /* missing included makefiles: make them if there is a way, then start again */
+    if (mk_nmissing) {
+        struct mk_words inc = { 0 };
+        int k;
+        for (k = 0; k < mk_nmissing; k++) {
+            /* -I directories and the usual ones are searched first */
+            int found = 0, d;
+            const char *std[] = { "/usr/local/include", "/usr/include", NULL };
+            if (mk_missing[k].path[0] != '/') {
+                for (d = 0; d < mk_include_dirs.n && !found; d++) {
+                    char p[PATH_MAX];
+                    snprintf(p, sizeof p, "%s/%s", mk_include_dirs.v[d], mk_missing[k].path);
+                    if (mk_file_exists(p)) { mk_read_file(p, 1, 0); found = 1; }
+                }
+                for (d = 0; std[d] && !found && mk_missing[k].must; d++) {
+                    char p[PATH_MAX];
+                    snprintf(p, sizeof p, "%s/%s", std[d], mk_missing[k].path);
+                    if (mk_file_exists(p)) { mk_read_file(p, 1, 0); found = 1; }
+                }
+            }
+            if (found) continue;
+            if (mk_can_make(mk_missing[k].path, 0)) mk_w_add(&inc, mk_xstrdup(mk_missing[k].path));
+            else if (mk_missing[k].must) {
+                fflush(stdout);
+                fprintf(stderr, "%s:%d: %s: %s\n", mk_missing[k].file, mk_missing[k].line, mk_missing[k].path, strerror(ENOENT));
+                mk_fatal_at(NULL, 0, "No rule to make target '%s'", mk_missing[k].path);
+            }
+        }
+        if (inc.n && mk_restarts < 10) {
+            mk_make_goals(&inc, 1);
+            if (mk_any_error) { mk_at_exit_dir(); return 2; }
+            {
+                char n[16];
+                sprintf(n, "%d", mk_restarts + 1);
+                setenv("MAKE_RESTARTS", n, 1);
+                if (mk_print_dir) { char lv[16]; sprintf(lv, "%d", mk_makelevel); setenv("MAKELEVEL", lv, 1); }
+                if (chdir(mk_start_dir) < 0) return 2;
+                fflush(stdout);
+                {
+                    char self[PATH_MAX];
+                    ssize_t l = readlink("/proc/self/exe", self, sizeof self - 1);
+                    if (l > 0) { self[l] = 0; execv(self, argv); }
+                }
+                fprintf(stderr, "%s: cannot restart: %s\n", mk_prog, strerror(errno));
+                return 2;
+            }
+        }
+    }
+
+    if (!goals.n) {
+        char *dg = mk_var_value(".DEFAULT_GOAL");
+        char *dgs = mk_strip(dg);
+        if (*dgs) mk_w_split(&goals, dgs);
+        else if (mk_default_goal) mk_w_add(&goals, mk_xstrdup(mk_default_goal));
+        free(dg); free(dgs);
+        if (!goals.n) { fflush(stdout); fprintf(stderr, "%s: *** No targets.  Stop.\n", mk_pfx()); mk_at_exit_dir(); return 2; }
+    }
+    signal(SIGPIPE, SIG_DFL);
+    mk_make_goals(&goals, 0);
+    mk_at_exit_dir();
+    if (mk_question && mk_any_error) return 1;
+    return mk_any_error ? 2 : 0;
+}
+
+/* ==== doas ==== */
+/* doas: run a command as another user, as OpenBSD's doas does, on c.h. setuid root, so it is kept small and
+ * on its own, not in rifle. the rules are in /etc/doas.conf and the .conf files in /etc/doas.d (doas.conf(5)); the passwords
+ * are checked against /etc/shadow here: yescrypt, SHA-512 and SHA-256 crypt, bcrypt. */
+
+#ifndef da_DOAS_CONF
+#define da_DOAS_CONF "/etc/doas.conf"
+#endif
+#ifndef da_DOAS_CONFD
+#define da_DOAS_CONFD "/etc/doas.d"
+#endif
+#ifndef da_DOAS_SHADOW
+#define da_DOAS_SHADOW "/etc/shadow"
+#endif
+#ifndef da_DOAS_TSDIR
+#define da_DOAS_TSDIR "/run/doas"
+#endif
+#ifndef da_DOAS_LOG
+#define da_DOAS_LOG "/dev/log"
+#endif
+#define da_DOAS_PERSIST_SECS 300
+#define da_DOAS_SAFEPATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+/* ---- password hashes: $y$ yescrypt, $6$ and $5$ SHA-crypt, $2b$ bcrypt ---- */
+
+typedef unsigned int da_u32;
+typedef unsigned long long da_u64;
+
+static void da_wipe(void *p, size_t n) { volatile unsigned char *v = p; while (n--) *v++ = 0; }
+
+/* SHA-256 */
+struct da_sha256 { da_u32 h[8]; da_u64 len; unsigned char buf[64]; size_t n; };
+static const da_u32 da_k256[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+    0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+    0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 };
+#define da_ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+static void da_sha256_block(struct da_sha256 *c, const unsigned char *p)
+{
+    da_u32 w[64], a, b, cc, d, e, f, g, h, t1, t2;
+    int i;
+    for (i = 0; i < 16; i++) w[i] = (da_u32)p[4 * i] << 24 | (da_u32)p[4 * i + 1] << 16 | (da_u32)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (; i < 64; i++) {
+        da_u32 s0 = da_ROR32(w[i - 15], 7) ^ da_ROR32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        da_u32 s1 = da_ROR32(w[i - 2], 17) ^ da_ROR32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3]; e = c->h[4]; f = c->h[5]; g = c->h[6]; h = c->h[7];
+    for (i = 0; i < 64; i++) {
+        t1 = h + (da_ROR32(e, 6) ^ da_ROR32(e, 11) ^ da_ROR32(e, 25)) + ((e & f) ^ (~e & g)) + da_k256[i] + w[i];
+        t2 = (da_ROR32(a, 2) ^ da_ROR32(a, 13) ^ da_ROR32(a, 22)) + ((a & b) ^ (a & cc) ^ (b & cc));
+        h = g; g = f; f = e; e = d + t1; d = cc; cc = b; b = a; a = t1 + t2;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d; c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
+}
+static void da_sha256_init(struct da_sha256 *c)
+{
+    static const da_u32 iv[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+    memcpy(c->h, iv, sizeof iv); c->len = 0; c->n = 0;
+}
+static void da_sha256_update(struct da_sha256 *c, const void *data, size_t n)
+{
+    const unsigned char *p = data;
+    c->len += n;
+    while (n) {
+        size_t k = 64 - c->n < n ? 64 - c->n : n;
+        memcpy(c->buf + c->n, p, k); c->n += k; p += k; n -= k;
+        if (c->n == 64) { da_sha256_block(c, c->buf); c->n = 0; }
+    }
+}
+static void da_sha256_final(struct da_sha256 *c, unsigned char out[32])
+{
+    da_u64 bits = c->len * 8;
+    unsigned char pad = 0x80, z = 0, lb[8];
+    int i;
+    da_sha256_update(c, &pad, 1);
+    while (c->n != 56) da_sha256_update(c, &z, 1);
+    for (i = 0; i < 8; i++) lb[i] = (unsigned char)(bits >> (56 - 8 * i));
+    da_sha256_update(c, lb, 8);
+    for (i = 0; i < 8; i++) { out[4 * i] = c->h[i] >> 24; out[4 * i + 1] = c->h[i] >> 16; out[4 * i + 2] = c->h[i] >> 8; out[4 * i + 3] = c->h[i]; }
+    da_wipe(c, sizeof *c);
+}
+static void da_sha256_buf(const void *in, size_t n, unsigned char out[32]) { struct da_sha256 c; da_sha256_init(&c); da_sha256_update(&c, in, n); da_sha256_final(&c, out); }
+
+/* SHA-512 */
+struct da_sha512 { da_u64 h[8]; da_u64 len; unsigned char buf[128]; size_t n; };
+static const da_u64 da_k512[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL, 0x3956c25bf348b538ULL,
+    0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL, 0xd807aa98a3030242ULL, 0x12835b0145706fbeULL,
+    0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL, 0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL,
+    0xc19bf174cf692694ULL, 0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL, 0x983e5152ee66dfabULL,
+    0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL, 0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL,
+    0x06ca6351e003826fULL, 0x142929670a0e6e70ULL, 0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL,
+    0x53380d139d95b3dfULL, 0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL, 0xd192e819d6ef5218ULL,
+    0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL, 0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL,
+    0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL, 0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL,
+    0x682e6ff3d6b2b8a3ULL, 0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL, 0xca273eceea26619cULL,
+    0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL, 0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL,
+    0x113f9804bef90daeULL, 0x1b710b35131c471bULL, 0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL,
+    0x431d67c49c100d4cULL, 0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL };
+#define da_ROR64(x, n) (((x) >> (n)) | ((x) << (64 - (n))))
+static void da_sha512_block(struct da_sha512 *c, const unsigned char *p)
+{
+    da_u64 w[80], a, b, cc, d, e, f, g, h, t1, t2;
+    int i, j;
+    for (i = 0; i < 16; i++) { w[i] = 0; for (j = 0; j < 8; j++) w[i] = w[i] << 8 | p[8 * i + j]; }
+    for (; i < 80; i++) {
+        da_u64 s0 = da_ROR64(w[i - 15], 1) ^ da_ROR64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+        da_u64 s1 = da_ROR64(w[i - 2], 19) ^ da_ROR64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3]; e = c->h[4]; f = c->h[5]; g = c->h[6]; h = c->h[7];
+    for (i = 0; i < 80; i++) {
+        t1 = h + (da_ROR64(e, 14) ^ da_ROR64(e, 18) ^ da_ROR64(e, 41)) + ((e & f) ^ (~e & g)) + da_k512[i] + w[i];
+        t2 = (da_ROR64(a, 28) ^ da_ROR64(a, 34) ^ da_ROR64(a, 39)) + ((a & b) ^ (a & cc) ^ (b & cc));
+        h = g; g = f; f = e; e = d + t1; d = cc; cc = b; b = a; a = t1 + t2;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d; c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
+}
+static void da_sha512_init(struct da_sha512 *c)
+{
+    static const da_u64 iv[8] = { 0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL };
+    memcpy(c->h, iv, sizeof iv); c->len = 0; c->n = 0;
+}
+static void da_sha512_update(struct da_sha512 *c, const void *data, size_t n)
+{
+    const unsigned char *p = data;
+    c->len += n;
+    while (n) {
+        size_t k = 128 - c->n < n ? 128 - c->n : n;
+        memcpy(c->buf + c->n, p, k); c->n += k; p += k; n -= k;
+        if (c->n == 128) { da_sha512_block(c, c->buf); c->n = 0; }
+    }
+}
+static void da_sha512_final(struct da_sha512 *c, unsigned char out[64])
+{
+    da_u64 bits = c->len * 8;
+    unsigned char pad = 0x80, z = 0, lb[16] = { 0 };
+    int i, j;
+    da_sha512_update(c, &pad, 1);
+    while (c->n != 112) da_sha512_update(c, &z, 1);
+    for (i = 0; i < 8; i++) lb[8 + i] = (unsigned char)(bits >> (56 - 8 * i));
+    da_sha512_update(c, lb, 16);
+    for (i = 0; i < 8; i++) for (j = 0; j < 8; j++) out[8 * i + j] = (unsigned char)(c->h[i] >> (56 - 8 * j));
+    da_wipe(c, sizeof *c);
+}
+
+/* HMAC-SHA256 and PBKDF2-HMAC-SHA256 */
+static void da_hmac256(const void *key, size_t kl, const void *msg, size_t ml, unsigned char out[32])
+{
+    unsigned char k[64], ipad[64], opad[64], ih[32];
+    struct da_sha256 c;
+    int i;
+    memset(k, 0, 64);
+    if (kl > 64) da_sha256_buf(key, kl, k); else memcpy(k, key, kl);
+    for (i = 0; i < 64; i++) { ipad[i] = k[i] ^ 0x36; opad[i] = k[i] ^ 0x5c; }
+    da_sha256_init(&c); da_sha256_update(&c, ipad, 64); da_sha256_update(&c, msg, ml); da_sha256_final(&c, ih);
+    da_sha256_init(&c); da_sha256_update(&c, opad, 64); da_sha256_update(&c, ih, 32); da_sha256_final(&c, out);
+    da_wipe(k, 64); da_wipe(ipad, 64); da_wipe(opad, 64); da_wipe(ih, 32);
+}
+static void da_pbkdf2_256(const void *pw, size_t pl, const void *salt, size_t sl, da_u64 iter, unsigned char *out, size_t ol)
+{
+    unsigned char k[64], ipad[64], opad[64], u[32], t[32];
+    struct da_sha256 ci, co, c;
+    da_u32 blk;
+    size_t i, n;
+    da_u64 it;
+    memset(k, 0, 64);
+    if (pl > 64) da_sha256_buf(pw, pl, k); else memcpy(k, pw, pl);
+    for (i = 0; i < 64; i++) { ipad[i] = k[i] ^ 0x36; opad[i] = k[i] ^ 0x5c; }
+    da_sha256_init(&ci); da_sha256_update(&ci, ipad, 64);
+    da_sha256_init(&co); da_sha256_update(&co, opad, 64);
+    for (blk = 1; ol; blk++) {
+        unsigned char be[4] = { blk >> 24, blk >> 16, blk >> 8, blk };
+        c = ci; da_sha256_update(&c, salt, sl); da_sha256_update(&c, be, 4); da_sha256_final(&c, u);
+        c = co; da_sha256_update(&c, u, 32); da_sha256_final(&c, u);
+        memcpy(t, u, 32);
+        for (it = 1; it < iter; it++) {
+            c = ci; da_sha256_update(&c, u, 32); da_sha256_final(&c, u);
+            c = co; da_sha256_update(&c, u, 32); da_sha256_final(&c, u);
+            for (i = 0; i < 32; i++) t[i] ^= u[i];
+        }
+        n = ol < 32 ? ol : 32;
+        memcpy(out, t, n); out += n; ol -= n;
+    }
+    da_wipe(k, 64); da_wipe(ipad, 64); da_wipe(opad, 64); da_wipe(u, 32); da_wipe(t, 32); da_wipe(&ci, sizeof ci); da_wipe(&co, sizeof co);
+}
+
+static const char da_itoa64[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+static int da_atoi64(int c)
+{
+    const char *p = c ? strchr(da_itoa64, c) : NULL;
+    return p ? (int)(p - da_itoa64) : 64;
+}
+
+/* SHA-crypt, $5$ and $6$ (Drepper) */
+static void da_b64_24(char **p, unsigned b2, unsigned b1, unsigned b0, int n)
+{
+    da_u32 w = (b2 << 16) | (b1 << 8) | b0;
+    while (n-- > 0) { *(*p)++ = da_itoa64[w & 63]; w >>= 6; }
+}
+static char *da_sha_crypt(const char *key, const char *setting, char *out, size_t outsz)
+{
+    int is512 = setting[1] == '6', hl = is512 ? 64 : 32, i;
+    const char *s = setting + 3, *salt;
+    unsigned long rounds = 5000;
+    int custom = 0;
+    size_t kl = strlen(key), sl, cnt;
+    unsigned char A[64], B[64], DP[64], DS[64], *P, *S;
+    char *o;
+    union { struct da_sha256 a; struct da_sha512 b; } c;
+#define da_H_INIT() (is512 ? da_sha512_init(&c.b) : da_sha256_init(&c.a))
+#define da_H_UP(p, n) (is512 ? da_sha512_update(&c.b, p, n) : da_sha256_update(&c.a, p, n))
+#define da_H_FIN(o) (is512 ? da_sha512_final(&c.b, o) : da_sha256_final(&c.a, o))
+    if (!strncmp(s, "rounds=", 7)) {
+        char *e;
+        unsigned long r = strtoul(s + 7, &e, 10);
+        if (*e != '$' || e == s + 7) return NULL;
+        rounds = r < 1000 ? 1000 : r > 999999999 ? 999999999 : r;
+        custom = 1;
+        s = e + 1;
+    }
+    salt = s;
+    for (sl = 0; sl < 16 && salt[sl] && salt[sl] != '$'; sl++) ;
+    da_H_INIT(); da_H_UP(key, kl); da_H_UP(salt, sl); da_H_UP(key, kl); da_H_FIN(B);
+    da_H_INIT(); da_H_UP(key, kl); da_H_UP(salt, sl);
+    for (cnt = kl; cnt > (size_t)hl; cnt -= hl) da_H_UP(B, hl);
+    da_H_UP(B, cnt);
+    for (cnt = kl; cnt; cnt >>= 1) { if (cnt & 1) da_H_UP(B, hl); else da_H_UP(key, kl); }
+    da_H_FIN(A);
+    da_H_INIT(); for (cnt = 0; cnt < kl; cnt++) da_H_UP(key, kl); da_H_FIN(DP);
+    P = malloc(kl + 1);
+    for (cnt = 0; cnt + hl <= kl; cnt += hl) memcpy(P + cnt, DP, hl);
+    memcpy(P + cnt, DP, kl - cnt);
+    da_H_INIT(); for (cnt = 0; cnt < 16u + A[0]; cnt++) da_H_UP(salt, sl); da_H_FIN(DS);
+    S = malloc(sl + 1);
+    memcpy(S, DS, sl);
+    for (cnt = 0; cnt < rounds; cnt++) {
+        da_H_INIT();
+        if (cnt & 1) da_H_UP(P, kl); else da_H_UP(A, hl);
+        if (cnt % 3) da_H_UP(S, sl);
+        if (cnt % 7) da_H_UP(P, kl);
+        if (cnt & 1) da_H_UP(A, hl); else da_H_UP(P, kl);
+        da_H_FIN(A);
+    }
+    if (outsz < 140) { free(P); free(S); return NULL; }
+    o = out + sprintf(out, "$%c$", setting[1]);
+    if (custom) o += sprintf(o, "rounds=%lu$", rounds);
+    memcpy(o, salt, sl); o += sl; *o++ = '$';
+    if (is512) {
+        for (i = 0; i < 21; i++) {
+            int a = i, b = i + 21, d = i + 42;
+            if (i % 3 == 0) da_b64_24(&o, A[a], A[b], A[d], 4);
+            else if (i % 3 == 1) da_b64_24(&o, A[b], A[d], A[a], 4);
+            else da_b64_24(&o, A[d], A[a], A[b], 4);
+        }
+        da_b64_24(&o, 0, 0, A[63], 2);
+    } else {
+        for (i = 0; i < 10; i++) {
+            int a = i, b = i + 10, d = i + 20;
+            if (i % 3 == 0) da_b64_24(&o, A[a], A[b], A[d], 4);
+            else if (i % 3 == 1) da_b64_24(&o, A[d], A[a], A[b], 4);
+            else da_b64_24(&o, A[b], A[d], A[a], 4);
+        }
+        da_b64_24(&o, 0, A[31], A[30], 3);
+    }
+    *o = 0;
+    da_wipe(A, 64); da_wipe(B, 64); da_wipe(DP, 64); da_wipe(DS, 64); da_wipe(P, kl); da_wipe(S, sl); da_wipe(&c, sizeof c);
+    free(P); free(S);
+    return out;
+#undef da_H_INIT
+#undef da_H_UP
+#undef da_H_FIN
+}
+
+/* yescrypt, as libxcrypt makes $y$ hashes: the reference algorithm, pwxform with 12 KiB S-boxes */
+#define da_PWXsimple 2
+#define da_PWXgather 4
+#define da_PWXrounds 6
+#define da_Swidth 8
+#define da_PWXbytes (da_PWXgather * da_PWXsimple * 8)
+#define da_PWXwords (da_PWXbytes / 4)
+#define da_Sbytes (3 * (1 << da_Swidth) * da_PWXsimple * 8)
+#define da_Swords (da_Sbytes / 4)
+#define da_Smask (((1 << da_Swidth) - 1) * da_PWXsimple * 8)
+#define da_YESCRYPT_RW 0x002
+#define da_YESCRYPT_ROUNDS_6 0x004
+#define da_YESCRYPT_GATHER_4 0x010
+#define da_YESCRYPT_SIMPLE_2 0x020
+#define da_YESCRYPT_SBOX_12K 0x080
+#define da_YESCRYPT_RW_FLAVOR_MASK 0x3fc
+#define da_YESCRYPT_PREHASH 0x10000000
+
+struct da_pwx { da_u32 (*S0)[2], (*S1)[2], (*S2)[2]; size_t w; };
+
+static void da_salsa20(da_u32 B[16], da_u32 rounds)
+{
+    da_u32 x[16];
+    size_t i;
+    for (i = 0; i < 16; i++) x[i * 5 % 16] = B[i];   /* the reference keeps blocks SIMD-shuffled */
+#define da_R(a, b) (((a) << (b)) | ((a) >> (32 - (b))))
+    for (i = 0; i < rounds; i += 2) {
+        x[4] ^= da_R(x[0] + x[12], 7); x[8] ^= da_R(x[4] + x[0], 9); x[12] ^= da_R(x[8] + x[4], 13); x[0] ^= da_R(x[12] + x[8], 18);
+        x[9] ^= da_R(x[5] + x[1], 7); x[13] ^= da_R(x[9] + x[5], 9); x[1] ^= da_R(x[13] + x[9], 13); x[5] ^= da_R(x[1] + x[13], 18);
+        x[14] ^= da_R(x[10] + x[6], 7); x[2] ^= da_R(x[14] + x[10], 9); x[6] ^= da_R(x[2] + x[14], 13); x[10] ^= da_R(x[6] + x[2], 18);
+        x[3] ^= da_R(x[15] + x[11], 7); x[7] ^= da_R(x[3] + x[15], 9); x[11] ^= da_R(x[7] + x[3], 13); x[15] ^= da_R(x[11] + x[7], 18);
+        x[1] ^= da_R(x[0] + x[3], 7); x[2] ^= da_R(x[1] + x[0], 9); x[3] ^= da_R(x[2] + x[1], 13); x[0] ^= da_R(x[3] + x[2], 18);
+        x[6] ^= da_R(x[5] + x[4], 7); x[7] ^= da_R(x[6] + x[5], 9); x[4] ^= da_R(x[7] + x[6], 13); x[5] ^= da_R(x[4] + x[7], 18);
+        x[11] ^= da_R(x[10] + x[9], 7); x[8] ^= da_R(x[11] + x[10], 9); x[9] ^= da_R(x[8] + x[11], 13); x[10] ^= da_R(x[9] + x[8], 18);
+        x[12] ^= da_R(x[15] + x[14], 7); x[13] ^= da_R(x[12] + x[15], 9); x[14] ^= da_R(x[13] + x[12], 13); x[15] ^= da_R(x[14] + x[13], 18);
+    }
+#undef da_R
+    for (i = 0; i < 16; i++) B[i] += x[i * 5 % 16];
+}
+static void da_blkcpy(da_u32 *d, const da_u32 *s, size_t n) { memcpy(d, s, n * 4); }
+static void da_blkxor(da_u32 *d, const da_u32 *s, size_t n) { while (n--) *d++ ^= *s++; }
+static void da_blockmix_salsa8(da_u32 *B, da_u32 *Y, size_t r)
+{
+    da_u32 X[16];
+    size_t i;
+    da_blkcpy(X, &B[(2 * r - 1) * 16], 16);
+    for (i = 0; i < 2 * r; i++) { da_blkxor(X, &B[i * 16], 16); da_salsa20(X, 8); da_blkcpy(&Y[i * 16], X, 16); }
+    for (i = 0; i < r; i++) da_blkcpy(&B[i * 16], &Y[(i * 2) * 16], 16);
+    for (i = 0; i < r; i++) da_blkcpy(&B[(i + r) * 16], &Y[(i * 2 + 1) * 16], 16);
+}
+static void da_pwxform(da_u32 *B, struct da_pwx *ctx)
+{
+    da_u32 (*X)[da_PWXsimple][2] = (da_u32 (*)[da_PWXsimple][2])B;
+    da_u32 (*S0)[2] = ctx->S0, (*S1)[2] = ctx->S1, (*S2)[2] = ctx->S2;
+    size_t w = ctx->w, i, j, k;
+    for (i = 0; i < da_PWXrounds; i++)
+        for (j = 0; j < da_PWXgather; j++) {
+            da_u32 xl = X[j][0][0], xh = X[j][0][1];
+            da_u32 (*p0)[2] = S0 + (xl & da_Smask) / sizeof(*S0);
+            da_u32 (*p1)[2] = S1 + (xh & da_Smask) / sizeof(*S1);
+            for (k = 0; k < da_PWXsimple; k++) {
+                da_u64 x, s0 = ((da_u64)p0[k][1] << 32) + p0[k][0], s1 = ((da_u64)p1[k][1] << 32) + p1[k][0];
+                xl = X[j][k][0]; xh = X[j][k][1];
+                x = (da_u64)xh * xl;
+                x += s0;
+                x ^= s1;
+                X[j][k][0] = (da_u32)x; X[j][k][1] = (da_u32)(x >> 32);
+                if (i != 0 && i != da_PWXrounds - 1) { S2[w][0] = (da_u32)x; S2[w][1] = (da_u32)(x >> 32); w++; }
+            }
+        }
+    ctx->S0 = S2; ctx->S1 = S0; ctx->S2 = S1;
+    ctx->w = w & ((1 << da_Swidth) * da_PWXsimple - 1);
+}
+static void da_blockmix_pwxform(da_u32 *B, size_t r, struct da_pwx *ctx)
+{
+    da_u32 X[da_PWXwords];
+    size_t r1 = 128 * r / da_PWXbytes, i;
+    da_blkcpy(X, &B[(r1 - 1) * da_PWXwords], da_PWXwords);
+    for (i = 0; i < r1; i++) {
+        if (r1 > 1) da_blkxor(X, &B[i * da_PWXwords], da_PWXwords);
+        da_pwxform(X, ctx);
+        da_blkcpy(&B[i * da_PWXwords], X, da_PWXwords);
+    }
+    i = (r1 - 1) * da_PWXbytes / 64;
+    da_salsa20(&B[i * 16], 2);
+    for (i++; i < 2 * r; i++) { da_blkxor(&B[i * 16], &B[(i - 1) * 16], 16); da_salsa20(&B[i * 16], 2); }
+}
+static da_u64 da_integerify(const da_u32 *B, size_t r) { const da_u32 *X = &B[(2 * r - 1) * 16]; return ((da_u64)X[13] << 32) + X[0]; }
+static da_u64 da_p2floor(da_u64 x) { da_u64 y; while ((y = x & (x - 1))) x = y; return x; }
+static da_u64 da_wrap(da_u64 x, da_u64 i) { da_u64 n = da_p2floor(i); return (x & (n - 1)) + (i - n); }
+static void da_blockmix(da_u32 *X, da_u32 *Y, size_t r, struct da_pwx *ctx) { if (ctx) da_blockmix_pwxform(X, r, ctx); else da_blockmix_salsa8(X, Y, r); }
+static void da_smix1(da_u32 *B, size_t r, da_u64 N, int rw, da_u32 *V, da_u32 *XY, struct da_pwx *ctx)
+{
+    size_t s = 32 * r, k, i2;
+    da_u32 *X = XY, *Y = &XY[s];
+    da_u64 i, j;
+    for (k = 0; k < 2 * r; k++) for (i2 = 0; i2 < 16; i2++) X[k * 16 + i2] = B[k * 16 + (i2 * 5 % 16)];
+    for (i = 0; i < N; i++) {
+        da_blkcpy(&V[i * s], X, s);
+        if (rw && i > 1) { j = da_wrap(da_integerify(X, r), i); da_blkxor(X, &V[j * s], s); }
+        da_blockmix(X, Y, r, ctx);
+    }
+    for (k = 0; k < 2 * r; k++) for (i2 = 0; i2 < 16; i2++) B[k * 16 + (i2 * 5 % 16)] = X[k * 16 + i2];
+}
+static void da_smix2(da_u32 *B, size_t r, da_u64 N, da_u64 Nloop, int rw, da_u32 *V, da_u32 *XY, struct da_pwx *ctx)
+{
+    size_t s = 32 * r, k, i2;
+    da_u32 *X = XY, *Y = &XY[s];
+    da_u64 i, j;
+    if (!Nloop) return;
+    for (k = 0; k < 2 * r; k++) for (i2 = 0; i2 < 16; i2++) X[k * 16 + i2] = B[k * 16 + (i2 * 5 % 16)];
+    for (i = 0; i < Nloop; i++) {
+        j = da_integerify(X, r) & (N - 1);
+        da_blkxor(X, &V[j * s], s);
+        if (rw) da_blkcpy(&V[j * s], X, s);
+        da_blockmix(X, Y, r, ctx);
+    }
+    for (k = 0; k < 2 * r; k++) for (i2 = 0; i2 < 16; i2++) B[k * 16 + (i2 * 5 % 16)] = X[k * 16 + i2];
+}
+static int da_yescrypt_body(const unsigned char *pw, size_t pl, const unsigned char *salt, size_t sl, da_u32 flags, da_u64 N, da_u32 r, da_u32 p,
+    da_u32 t, unsigned char *out, size_t outlen)
+{
+    size_t s = 32 * r, Bsz = (size_t)128 * r * p;
+    da_u32 *V, *B, *XY, *S, i;
+    struct da_pwx *ctx;
+    da_u32 sha[8];
+    unsigned char dk[32];
+    da_u64 Nchunk, Nloop_all, Nloop_rw, Vchunk;
+    if (N < 2 || (N & (N - 1)) || !r || !p || (da_u64)r * p >= (1u << 30) || N > ((da_u64)1 << 32) / r) return -1;
+    V = malloc((size_t)128 * r * N); B = malloc(Bsz); XY = malloc((size_t)256 * r); S = malloc((size_t)da_Sbytes * p); ctx = malloc(p * sizeof *ctx);
+    if (!V || !B || !XY || !S || !ctx) { free(V); free(B); free(XY); free(S); free(ctx); return -1; }
+    da_hmac256((flags & da_YESCRYPT_PREHASH) ? "yescrypt-prehash" : "yescrypt", (flags & da_YESCRYPT_PREHASH) ? 16 : 8, pw, pl, (unsigned char *)sha);
+    pw = (unsigned char *)sha; pl = sizeof sha;
+    da_pbkdf2_256(pw, pl, salt, sl, 1, (unsigned char *)B, Bsz);
+    memcpy(sha, B, sizeof sha);
+    /* smix */
+    Nchunk = N / p;
+    Nloop_all = Nchunk;
+    if (t <= 1) { if (t) Nloop_all *= 2; Nloop_all = (Nloop_all + 2) / 3; } else Nloop_all *= t - 1;
+    Nloop_rw = Nloop_all / p;
+    Nchunk &= ~(da_u64)1;
+    Nloop_all++; Nloop_all &= ~(da_u64)1;
+    Nloop_rw++; Nloop_rw &= ~(da_u64)1;
+    for (i = 0, Vchunk = 0; i < p; i++, Vchunk += Nchunk) {
+        da_u64 Np = (i < p - 1) ? Nchunk : (N - Vchunk);
+        da_u32 *Bp = &B[s * i], *Vp = &V[s * Vchunk], *Sp = &S[(size_t)i * da_Swords];
+        da_smix1(Bp, 1, da_Sbytes / 128, 0, Sp, XY, NULL);
+        ctx[i].S2 = (da_u32 (*)[2])Sp;
+        ctx[i].S1 = ctx[i].S2 + (1 << da_Swidth) * da_PWXsimple;
+        ctx[i].S0 = ctx[i].S1 + (1 << da_Swidth) * da_PWXsimple;
+        ctx[i].w = 0;
+        if (i == 0) da_hmac256(Bp + (s - 16), 64, sha, 32, (unsigned char *)sha);
+        da_smix1(Bp, r, Np, 1, Vp, XY, &ctx[i]);
+        da_smix2(Bp, r, da_p2floor(Np), Nloop_rw, 1, Vp, XY, &ctx[i]);
+    }
+    for (i = 0; i < p; i++) da_smix2(&B[s * i], r, N, Nloop_all - Nloop_rw, 0, V, XY, &ctx[i]);
+    da_pbkdf2_256(sha, sizeof sha, B, Bsz, 1, outlen < 32 ? dk : out, outlen < 32 ? 32 : outlen);
+    if (outlen < 32) memcpy(out, dk, outlen);
+    if (!(flags & da_YESCRYPT_PREHASH)) {
+        unsigned char ck[32];
+        da_hmac256(out, 32, "Client Key", 10, ck);
+        da_sha256_buf(ck, 32, dk);
+        memcpy(out, dk, outlen < 32 ? outlen : 32);
+        da_wipe(ck, 32);
+    }
+    da_wipe(V, (size_t)128 * r * N); da_wipe(B, Bsz); da_wipe(XY, (size_t)256 * r); da_wipe(S, (size_t)da_Sbytes * p); da_wipe(sha, sizeof sha); da_wipe(dk, 32);
+    free(V); free(B); free(XY); free(S); free(ctx);
+    return 0;
+}
+static int da_yescrypt_kdf(const unsigned char *pw, size_t pl, const unsigned char *salt, size_t sl, da_u32 flags, da_u64 N, da_u32 r, da_u32 p,
+    da_u32 t, unsigned char *out, size_t outlen)
+{
+    unsigned char dk[32];
+    if ((flags & da_YESCRYPT_RW) && p >= 1 && N / p >= 0x100 && N / p * r >= 0x20000) {
+        if (da_yescrypt_body(pw, pl, salt, sl, flags | da_YESCRYPT_PREHASH, N >> 6, r, p, 0, dk, sizeof dk)) return -1;
+        pw = dk; pl = sizeof dk;
+    }
+    if (da_yescrypt_body(pw, pl, salt, sl, flags, N, r, p, t, out, outlen)) return -1;
+    da_wipe(dk, sizeof dk);
+    return 0;
+}
+static const char *da_dec64_u32(da_u32 *dst, const char *src, da_u32 min)
+{
+    da_u32 start = 0, end = 47, chars = 1, bits = 0, c;
+    c = da_atoi64((unsigned char)*src++);
+    if (c > 63) return NULL;
+    *dst = min;
+    while (c > end) {
+        *dst += (end + 1 - start) << bits;
+        start = end + 1;
+        end = start + (62 - end) / 2;
+        chars++;
+        bits += 6;
+    }
+    *dst += (c - start) << bits;
+    while (--chars) {
+        c = da_atoi64((unsigned char)*src++);
+        if (c > 63) return NULL;
+        bits -= 6;
+        *dst += c << bits;
+    }
+    return src;
+}
+static int da_dec64_bytes(unsigned char *dst, size_t *dstlen, const char *src, size_t srclen)
+{
+    size_t pos = 0;
+    while (srclen) {
+        da_u32 value = 0, bits = 0;
+        while (srclen) {
+            da_u32 c = da_atoi64((unsigned char)*src);
+            if (c > 63) return -1;
+            src++; srclen--;
+            value |= c << bits;
+            bits += 6;
+            if (bits >= 24) break;
+        }
+        if (bits < 12) return -1;
+        while (bits >= 8) {
+            if (pos >= *dstlen) return -1;
+            dst[pos++] = (unsigned char)value;
+            value >>= 8;
+            bits -= 8;
+        }
+        if (value) return -1;
+    }
+    *dstlen = pos;
+    return 0;
+}
+static char *da_yescrypt_crypt(const char *key, const char *setting, char *out, size_t outsz)
+{
+    const char *s = setting + 3, *saltstr, *saltend;
+    da_u32 flavor, nlog2, r, p = 1, t = 0, flags;
+    unsigned char salt[64], hash[32];
+    size_t sl = sizeof salt, i;
+    char *o;
+    if (!(s = da_dec64_u32(&flavor, s, 0))) return NULL;
+    if (flavor < da_YESCRYPT_RW) flags = flavor;
+    else if (flavor <= da_YESCRYPT_RW + (da_YESCRYPT_RW_FLAVOR_MASK >> 2)) flags = da_YESCRYPT_RW + ((flavor - da_YESCRYPT_RW) << 2);
+    else return NULL;
+    if (flags != (da_YESCRYPT_RW | da_YESCRYPT_ROUNDS_6 | da_YESCRYPT_GATHER_4 | da_YESCRYPT_SIMPLE_2 | da_YESCRYPT_SBOX_12K)) return NULL;
+    if (!(s = da_dec64_u32(&nlog2, s, 1)) || nlog2 > 31) return NULL;
+    if (!(s = da_dec64_u32(&r, s, 1))) return NULL;
+    if (*s && *s != '$') {
+        da_u32 have = da_atoi64((unsigned char)*s++);
+        if (have > 63) return NULL;
+        if (have & 1) { if (!(s = da_dec64_u32(&p, s, 2))) return NULL; }
+        if (have & 2) { if (!(s = da_dec64_u32(&t, s, 1))) return NULL; }
+        if (have & ~3u) return NULL;   /* upgrades and ROMs: not in $y$ hashes made for logins */
+    }
+    if (*s++ != '$') return NULL;
+    saltstr = s;
+    saltend = strchr(saltstr, '$');
+    if (!saltend) saltend = saltstr + strlen(saltstr);
+    if (da_dec64_bytes(salt, &sl, saltstr, saltend - saltstr)) return NULL;
+    if (da_yescrypt_kdf((const unsigned char *)key, strlen(key), salt, sl, flags, (da_u64)1 << nlog2, r, p, t, hash, sizeof hash)) return NULL;
+    if (outsz < (size_t)(saltend - setting) + 1 + 44) return NULL;
+    memcpy(out, setting, saltend - setting);
+    o = out + (saltend - setting);
+    *o++ = '$';
+    for (i = 0; i < sizeof hash;) {
+        da_u32 value = 0, bits = 0;
+        do { value |= (da_u32)hash[i++] << bits; bits += 8; } while (bits < 24 && i < sizeof hash);
+        for (; bits > 0; bits = bits > 6 ? bits - 6 : 0) { *o++ = da_itoa64[value & 63]; value >>= 6; }
+    }
+    *o = 0;
+    da_wipe(hash, sizeof hash);
+    return out;
+}
+
+/* bcrypt, $2a$ $2b$ $2y$ */
+/* the initial state of Blowfish: the hex digits of pi after the point, P then the four S-boxes */
+static const uint32_t da_bf_init[1042] = {
+    0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344, 0xa4093822, 0x299f31d0,
+    0x082efa98, 0xec4e6c89, 0x452821e6, 0x38d01377, 0xbe5466cf, 0x34e90c6c,
+    0xc0ac29b7, 0xc97c50dd, 0x3f84d5b5, 0xb5470917, 0x9216d5d9, 0x8979fb1b,
+    0xd1310ba6, 0x98dfb5ac, 0x2ffd72db, 0xd01adfb7, 0xb8e1afed, 0x6a267e96,
+    0xba7c9045, 0xf12c7f99, 0x24a19947, 0xb3916cf7, 0x0801f2e2, 0x858efc16,
+    0x636920d8, 0x71574e69, 0xa458fea3, 0xf4933d7e, 0x0d95748f, 0x728eb658,
+    0x718bcd58, 0x82154aee, 0x7b54a41d, 0xc25a59b5, 0x9c30d539, 0x2af26013,
+    0xc5d1b023, 0x286085f0, 0xca417918, 0xb8db38ef, 0x8e79dcb0, 0x603a180e,
+    0x6c9e0e8b, 0xb01e8a3e, 0xd71577c1, 0xbd314b27, 0x78af2fda, 0x55605c60,
+    0xe65525f3, 0xaa55ab94, 0x57489862, 0x63e81440, 0x55ca396a, 0x2aab10b6,
+    0xb4cc5c34, 0x1141e8ce, 0xa15486af, 0x7c72e993, 0xb3ee1411, 0x636fbc2a,
+    0x2ba9c55d, 0x741831f6, 0xce5c3e16, 0x9b87931e, 0xafd6ba33, 0x6c24cf5c,
+    0x7a325381, 0x28958677, 0x3b8f4898, 0x6b4bb9af, 0xc4bfe81b, 0x66282193,
+    0x61d809cc, 0xfb21a991, 0x487cac60, 0x5dec8032, 0xef845d5d, 0xe98575b1,
+    0xdc262302, 0xeb651b88, 0x23893e81, 0xd396acc5, 0x0f6d6ff3, 0x83f44239,
+    0x2e0b4482, 0xa4842004, 0x69c8f04a, 0x9e1f9b5e, 0x21c66842, 0xf6e96c9a,
+    0x670c9c61, 0xabd388f0, 0x6a51a0d2, 0xd8542f68, 0x960fa728, 0xab5133a3,
+    0x6eef0b6c, 0x137a3be4, 0xba3bf050, 0x7efb2a98, 0xa1f1651d, 0x39af0176,
+    0x66ca593e, 0x82430e88, 0x8cee8619, 0x456f9fb4, 0x7d84a5c3, 0x3b8b5ebe,
+    0xe06f75d8, 0x85c12073, 0x401a449f, 0x56c16aa6, 0x4ed3aa62, 0x363f7706,
+    0x1bfedf72, 0x429b023d, 0x37d0d724, 0xd00a1248, 0xdb0fead3, 0x49f1c09b,
+    0x075372c9, 0x80991b7b, 0x25d479d8, 0xf6e8def7, 0xe3fe501a, 0xb6794c3b,
+    0x976ce0bd, 0x04c006ba, 0xc1a94fb6, 0x409f60c4, 0x5e5c9ec2, 0x196a2463,
+    0x68fb6faf, 0x3e6c53b5, 0x1339b2eb, 0x3b52ec6f, 0x6dfc511f, 0x9b30952c,
+    0xcc814544, 0xaf5ebd09, 0xbee3d004, 0xde334afd, 0x660f2807, 0x192e4bb3,
+    0xc0cba857, 0x45c8740f, 0xd20b5f39, 0xb9d3fbdb, 0x5579c0bd, 0x1a60320a,
+    0xd6a100c6, 0x402c7279, 0x679f25fe, 0xfb1fa3cc, 0x8ea5e9f8, 0xdb3222f8,
+    0x3c7516df, 0xfd616b15, 0x2f501ec8, 0xad0552ab, 0x323db5fa, 0xfd238760,
+    0x53317b48, 0x3e00df82, 0x9e5c57bb, 0xca6f8ca0, 0x1a87562e, 0xdf1769db,
+    0xd542a8f6, 0x287effc3, 0xac6732c6, 0x8c4f5573, 0x695b27b0, 0xbbca58c8,
+    0xe1ffa35d, 0xb8f011a0, 0x10fa3d98, 0xfd2183b8, 0x4afcb56c, 0x2dd1d35b,
+    0x9a53e479, 0xb6f84565, 0xd28e49bc, 0x4bfb9790, 0xe1ddf2da, 0xa4cb7e33,
+    0x62fb1341, 0xcee4c6e8, 0xef20cada, 0x36774c01, 0xd07e9efe, 0x2bf11fb4,
+    0x95dbda4d, 0xae909198, 0xeaad8e71, 0x6b93d5a0, 0xd08ed1d0, 0xafc725e0,
+    0x8e3c5b2f, 0x8e7594b7, 0x8ff6e2fb, 0xf2122b64, 0x8888b812, 0x900df01c,
+    0x4fad5ea0, 0x688fc31c, 0xd1cff191, 0xb3a8c1ad, 0x2f2f2218, 0xbe0e1777,
+    0xea752dfe, 0x8b021fa1, 0xe5a0cc0f, 0xb56f74e8, 0x18acf3d6, 0xce89e299,
+    0xb4a84fe0, 0xfd13e0b7, 0x7cc43b81, 0xd2ada8d9, 0x165fa266, 0x80957705,
+    0x93cc7314, 0x211a1477, 0xe6ad2065, 0x77b5fa86, 0xc75442f5, 0xfb9d35cf,
+    0xebcdaf0c, 0x7b3e89a0, 0xd6411bd3, 0xae1e7e49, 0x00250e2d, 0x2071b35e,
+    0x226800bb, 0x57b8e0af, 0x2464369b, 0xf009b91e, 0x5563911d, 0x59dfa6aa,
+    0x78c14389, 0xd95a537f, 0x207d5ba2, 0x02e5b9c5, 0x83260376, 0x6295cfa9,
+    0x11c81968, 0x4e734a41, 0xb3472dca, 0x7b14a94a, 0x1b510052, 0x9a532915,
+    0xd60f573f, 0xbc9bc6e4, 0x2b60a476, 0x81e67400, 0x08ba6fb5, 0x571be91f,
+    0xf296ec6b, 0x2a0dd915, 0xb6636521, 0xe7b9f9b6, 0xff34052e, 0xc5855664,
+    0x53b02d5d, 0xa99f8fa1, 0x08ba4799, 0x6e85076a, 0x4b7a70e9, 0xb5b32944,
+    0xdb75092e, 0xc4192623, 0xad6ea6b0, 0x49a7df7d, 0x9cee60b8, 0x8fedb266,
+    0xecaa8c71, 0x699a17ff, 0x5664526c, 0xc2b19ee1, 0x193602a5, 0x75094c29,
+    0xa0591340, 0xe4183a3e, 0x3f54989a, 0x5b429d65, 0x6b8fe4d6, 0x99f73fd6,
+    0xa1d29c07, 0xefe830f5, 0x4d2d38e6, 0xf0255dc1, 0x4cdd2086, 0x8470eb26,
+    0x6382e9c6, 0x021ecc5e, 0x09686b3f, 0x3ebaefc9, 0x3c971814, 0x6b6a70a1,
+    0x687f3584, 0x52a0e286, 0xb79c5305, 0xaa500737, 0x3e07841c, 0x7fdeae5c,
+    0x8e7d44ec, 0x5716f2b8, 0xb03ada37, 0xf0500c0d, 0xf01c1f04, 0x0200b3ff,
+    0xae0cf51a, 0x3cb574b2, 0x25837a58, 0xdc0921bd, 0xd19113f9, 0x7ca92ff6,
+    0x94324773, 0x22f54701, 0x3ae5e581, 0x37c2dadc, 0xc8b57634, 0x9af3dda7,
+    0xa9446146, 0x0fd0030e, 0xecc8c73e, 0xa4751e41, 0xe238cd99, 0x3bea0e2f,
+    0x3280bba1, 0x183eb331, 0x4e548b38, 0x4f6db908, 0x6f420d03, 0xf60a04bf,
+    0x2cb81290, 0x24977c79, 0x5679b072, 0xbcaf89af, 0xde9a771f, 0xd9930810,
+    0xb38bae12, 0xdccf3f2e, 0x5512721f, 0x2e6b7124, 0x501adde6, 0x9f84cd87,
+    0x7a584718, 0x7408da17, 0xbc9f9abc, 0xe94b7d8c, 0xec7aec3a, 0xdb851dfa,
+    0x63094366, 0xc464c3d2, 0xef1c1847, 0x3215d908, 0xdd433b37, 0x24c2ba16,
+    0x12a14d43, 0x2a65c451, 0x50940002, 0x133ae4dd, 0x71dff89e, 0x10314e55,
+    0x81ac77d6, 0x5f11199b, 0x043556f1, 0xd7a3c76b, 0x3c11183b, 0x5924a509,
+    0xf28fe6ed, 0x97f1fbfa, 0x9ebabf2c, 0x1e153c6e, 0x86e34570, 0xeae96fb1,
+    0x860e5e0a, 0x5a3e2ab3, 0x771fe71c, 0x4e3d06fa, 0x2965dcb9, 0x99e71d0f,
+    0x803e89d6, 0x5266c825, 0x2e4cc978, 0x9c10b36a, 0xc6150eba, 0x94e2ea78,
+    0xa5fc3c53, 0x1e0a2df4, 0xf2f74ea7, 0x361d2b3d, 0x1939260f, 0x19c27960,
+    0x5223a708, 0xf71312b6, 0xebadfe6e, 0xeac31f66, 0xe3bc4595, 0xa67bc883,
+    0xb17f37d1, 0x018cff28, 0xc332ddef, 0xbe6c5aa5, 0x65582185, 0x68ab9802,
+    0xeecea50f, 0xdb2f953b, 0x2aef7dad, 0x5b6e2f84, 0x1521b628, 0x29076170,
+    0xecdd4775, 0x619f1510, 0x13cca830, 0xeb61bd96, 0x0334fe1e, 0xaa0363cf,
+    0xb5735c90, 0x4c70a239, 0xd59e9e0b, 0xcbaade14, 0xeecc86bc, 0x60622ca7,
+    0x9cab5cab, 0xb2f3846e, 0x648b1eaf, 0x19bdf0ca, 0xa02369b9, 0x655abb50,
+    0x40685a32, 0x3c2ab4b3, 0x319ee9d5, 0xc021b8f7, 0x9b540b19, 0x875fa099,
+    0x95f7997e, 0x623d7da8, 0xf837889a, 0x97e32d77, 0x11ed935f, 0x16681281,
+    0x0e358829, 0xc7e61fd6, 0x96dedfa1, 0x7858ba99, 0x57f584a5, 0x1b227263,
+    0x9b83c3ff, 0x1ac24696, 0xcdb30aeb, 0x532e3054, 0x8fd948e4, 0x6dbc3128,
+    0x58ebf2ef, 0x34c6ffea, 0xfe28ed61, 0xee7c3c73, 0x5d4a14d9, 0xe864b7e3,
+    0x42105d14, 0x203e13e0, 0x45eee2b6, 0xa3aaabea, 0xdb6c4f15, 0xfacb4fd0,
+    0xc742f442, 0xef6abbb5, 0x654f3b1d, 0x41cd2105, 0xd81e799e, 0x86854dc7,
+    0xe44b476a, 0x3d816250, 0xcf62a1f2, 0x5b8d2646, 0xfc8883a0, 0xc1c7b6a3,
+    0x7f1524c3, 0x69cb7492, 0x47848a0b, 0x5692b285, 0x095bbf00, 0xad19489d,
+    0x1462b174, 0x23820e00, 0x58428d2a, 0x0c55f5ea, 0x1dadf43e, 0x233f7061,
+    0x3372f092, 0x8d937e41, 0xd65fecf1, 0x6c223bdb, 0x7cde3759, 0xcbee7460,
+    0x4085f2a7, 0xce77326e, 0xa6078084, 0x19f8509e, 0xe8efd855, 0x61d99735,
+    0xa969a7aa, 0xc50c06c2, 0x5a04abfc, 0x800bcadc, 0x9e447a2e, 0xc3453484,
+    0xfdd56705, 0x0e1e9ec9, 0xdb73dbd3, 0x105588cd, 0x675fda79, 0xe3674340,
+    0xc5c43465, 0x713e38d8, 0x3d28f89e, 0xf16dff20, 0x153e21e7, 0x8fb03d4a,
+    0xe6e39f2b, 0xdb83adf7, 0xe93d5a68, 0x948140f7, 0xf64c261c, 0x94692934,
+    0x411520f7, 0x7602d4f7, 0xbcf46b2e, 0xd4a20068, 0xd4082471, 0x3320f46a,
+    0x43b7d4b7, 0x500061af, 0x1e39f62e, 0x97244546, 0x14214f74, 0xbf8b8840,
+    0x4d95fc1d, 0x96b591af, 0x70f4ddd3, 0x66a02f45, 0xbfbc09ec, 0x03bd9785,
+    0x7fac6dd0, 0x31cb8504, 0x96eb27b3, 0x55fd3941, 0xda2547e6, 0xabca0a9a,
+    0x28507825, 0x530429f4, 0x0a2c86da, 0xe9b66dfb, 0x68dc1462, 0xd7486900,
+    0x680ec0a4, 0x27a18dee, 0x4f3ffea2, 0xe887ad8c, 0xb58ce006, 0x7af4d6b6,
+    0xaace1e7c, 0xd3375fec, 0xce78a399, 0x406b2a42, 0x20fe9e35, 0xd9f385b9,
+    0xee39d7ab, 0x3b124e8b, 0x1dc9faf7, 0x4b6d1856, 0x26a36631, 0xeae397b2,
+    0x3a6efa74, 0xdd5b4332, 0x6841e7f7, 0xca7820fb, 0xfb0af54e, 0xd8feb397,
+    0x454056ac, 0xba489527, 0x55533a3a, 0x20838d87, 0xfe6ba9b7, 0xd096954b,
+    0x55a867bc, 0xa1159a58, 0xcca92963, 0x99e1db33, 0xa62a4a56, 0x3f3125f9,
+    0x5ef47e1c, 0x9029317c, 0xfdf8e802, 0x04272f70, 0x80bb155c, 0x05282ce3,
+    0x95c11548, 0xe4c66d22, 0x48c1133f, 0xc70f86dc, 0x07f9c9ee, 0x41041f0f,
+    0x404779a4, 0x5d886e17, 0x325f51eb, 0xd59bc0d1, 0xf2bcc18f, 0x41113564,
+    0x257b7834, 0x602a9c60, 0xdff8e8a3, 0x1f636c1b, 0x0e12b4c2, 0x02e1329e,
+    0xaf664fd1, 0xcad18115, 0x6b2395e0, 0x333e92e1, 0x3b240b62, 0xeebeb922,
+    0x85b2a20e, 0xe6ba0d99, 0xde720c8c, 0x2da2f728, 0xd0127845, 0x95b794fd,
+    0x647d0862, 0xe7ccf5f0, 0x5449a36f, 0x877d48fa, 0xc39dfd27, 0xf33e8d1e,
+    0x0a476341, 0x992eff74, 0x3a6f6eab, 0xf4f8fd37, 0xa812dc60, 0xa1ebddf8,
+    0x991be14c, 0xdb6e6b0d, 0xc67b5510, 0x6d672c37, 0x2765d43b, 0xdcd0e804,
+    0xf1290dc7, 0xcc00ffa3, 0xb5390f92, 0x690fed0b, 0x667b9ffb, 0xcedb7d9c,
+    0xa091cf0b, 0xd9155ea3, 0xbb132f88, 0x515bad24, 0x7b9479bf, 0x763bd6eb,
+    0x37392eb3, 0xcc115979, 0x8026e297, 0xf42e312d, 0x6842ada7, 0xc66a2b3b,
+    0x12754ccc, 0x782ef11c, 0x6a124237, 0xb79251e7, 0x06a1bbe6, 0x4bfb6350,
+    0x1a6b1018, 0x11caedfa, 0x3d25bdd8, 0xe2e1c3c9, 0x44421659, 0x0a121386,
+    0xd90cec6e, 0xd5abea2a, 0x64af674e, 0xda86a85f, 0xbebfe988, 0x64e4c3fe,
+    0x9dbc8057, 0xf0f7c086, 0x60787bf8, 0x6003604d, 0xd1fd8346, 0xf6381fb0,
+    0x7745ae04, 0xd736fccc, 0x83426b33, 0xf01eab71, 0xb0804187, 0x3c005e5f,
+    0x77a057be, 0xbde8ae24, 0x55464299, 0xbf582e61, 0x4e58f48f, 0xf2ddfda2,
+    0xf474ef38, 0x8789bdc2, 0x5366f9c3, 0xc8b38e74, 0xb475f255, 0x46fcd9b9,
+    0x7aeb2661, 0x8b1ddf84, 0x846a0e79, 0x915f95e2, 0x466e598e, 0x20b45770,
+    0x8cd55591, 0xc902de4c, 0xb90bace1, 0xbb8205d0, 0x11a86248, 0x7574a99e,
+    0xb77f19b6, 0xe0a9dc09, 0x662d09a1, 0xc4324633, 0xe85a1f02, 0x09f0be8c,
+    0x4a99a025, 0x1d6efe10, 0x1ab93d1d, 0x0ba5a4df, 0xa186f20f, 0x2868f169,
+    0xdcb7da83, 0x573906fe, 0xa1e2ce9b, 0x4fcd7f52, 0x50115e01, 0xa70683fa,
+    0xa002b5c4, 0x0de6d027, 0x9af88c27, 0x773f8641, 0xc3604c06, 0x61a806b5,
+    0xf0177a28, 0xc0f586e0, 0x006058aa, 0x30dc7d62, 0x11e69ed7, 0x2338ea63,
+    0x53c2dd94, 0xc2c21634, 0xbbcbee56, 0x90bcb6de, 0xebfc7da1, 0xce591d76,
+    0x6f05e409, 0x4b7c0188, 0x39720a3d, 0x7c927c24, 0x86e3725f, 0x724d9db9,
+    0x1ac15bb4, 0xd39eb8fc, 0xed545578, 0x08fca5b5, 0xd83d7cd3, 0x4dad0fc4,
+    0x1e50ef5e, 0xb161e6f8, 0xa28514d9, 0x6c51133c, 0x6fd5c7e7, 0x56e14ec4,
+    0x362abfce, 0xddc6c837, 0xd79a3234, 0x92638212, 0x670efa8e, 0x406000e0,
+    0x3a39ce37, 0xd3faf5cf, 0xabc27737, 0x5ac52d1b, 0x5cb0679e, 0x4fa33742,
+    0xd3822740, 0x99bc9bbe, 0xd5118e9d, 0xbf0f7315, 0xd62d1c7e, 0xc700c47b,
+    0xb78c1b6b, 0x21a19045, 0xb26eb1be, 0x6a366eb4, 0x5748ab2f, 0xbc946e79,
+    0xc6a376d2, 0x6549c2c8, 0x530ff8ee, 0x468dde7d, 0xd5730a1d, 0x4cd04dc6,
+    0x2939bbdb, 0xa9ba4650, 0xac9526e8, 0xbe5ee304, 0xa1fad5f0, 0x6a2d519a,
+    0x63ef8ce2, 0x9a86ee22, 0xc089c2b8, 0x43242ef6, 0xa51e03aa, 0x9cf2d0a4,
+    0x83c061ba, 0x9be96a4d, 0x8fe51550, 0xba645bd6, 0x2826a2f9, 0xa73a3ae1,
+    0x4ba99586, 0xef5562e9, 0xc72fefd3, 0xf752f7da, 0x3f046f69, 0x77fa0a59,
+    0x80e4a915, 0x87b08601, 0x9b09e6ad, 0x3b3ee593, 0xe990fd5a, 0x9e34d797,
+    0x2cf0b7d9, 0x022b8b51, 0x96d5ac3a, 0x017da67d, 0xd1cf3ed6, 0x7c7d2d28,
+    0x1f9f25cf, 0xadf2b89b, 0x5ad6b472, 0x5a88f54c, 0xe029ac71, 0xe019a5e6,
+    0x47b0acfd, 0xed93fa9b, 0xe8d3c48d, 0x283b57cc, 0xf8d56629, 0x79132e28,
+    0x785f0191, 0xed756055, 0xf7960e44, 0xe3d35e8c, 0x15056dd4, 0x88f46dba,
+    0x03a16125, 0x0564f0bd, 0xc3eb9e15, 0x3c9057a2, 0x97271aec, 0xa93a072a,
+    0x1b3f6d9b, 0x1e6321f5, 0xf59c66fb, 0x26dcf319, 0x7533d928, 0xb155fdf5,
+    0x03563482, 0x8aba3cbb, 0x28517711, 0xc20ad9f8, 0xabcc5167, 0xccad925f,
+    0x4de81751, 0x3830dc8e, 0x379d5862, 0x9320f991, 0xea7a90c2, 0xfb3e7bce,
+    0x5121ce64, 0x774fbe32, 0xa8b6e37e, 0xc3293d46, 0x48de5369, 0x6413e680,
+    0xa2ae0810, 0xdd6db224, 0x69852dfd, 0x09072166, 0xb39a460a, 0x6445c0dd,
+    0x586cdecf, 0x1c20c8ae, 0x5bbef7dd, 0x1b588d40, 0xccd2017f, 0x6bb4e3bb,
+    0xdda26a7e, 0x3a59ff45, 0x3e350a44, 0xbcb4cdd5, 0x72eacea8, 0xfa6484bb,
+    0x8d6612ae, 0xbf3c6f47, 0xd29be463, 0x542f5d9e, 0xaec2771b, 0xf64e6370,
+    0x740e0d8d, 0xe75b1357, 0xf8721671, 0xaf537d5d, 0x4040cb08, 0x4eb4e2cc,
+    0x34d2466a, 0x0115af84, 0xe1b00428, 0x95983a1d, 0x06b89fb4, 0xce6ea048,
+    0x6f3f3b82, 0x3520ab82, 0x011a1d4b, 0x277227f8, 0x611560b1, 0xe7933fdc,
+    0xbb3a792b, 0x344525bd, 0xa08839e1, 0x51ce794b, 0x2f32c9b7, 0xa01fbac9,
+    0xe01cc87e, 0xbcc7d1f6, 0xcf0111c3, 0xa1e8aac7, 0x1a908749, 0xd44fbd9a,
+    0xd0dadecb, 0xd50ada38, 0x0339c32a, 0xc6913667, 0x8df9317c, 0xe0b12b4f,
+    0xf79e59b7, 0x43f5bb3a, 0xf2d519ff, 0x27d9459c, 0xbf97222c, 0x15e6fc2a,
+    0x0f91fc71, 0x9b941525, 0xfae59361, 0xceb69ceb, 0xc2a86459, 0x12baa8d1,
+    0xb6c1075e, 0xe3056a0c, 0x10d25065, 0xcb03a442, 0xe0ec6e0e, 0x1698db3b,
+    0x4c98a0be, 0x3278e964, 0x9f1f9532, 0xe0d392df, 0xd3a0342b, 0x8971f21e,
+    0x1b0a7441, 0x4ba3348c, 0xc5be7120, 0xc37632d8, 0xdf359f8d, 0x9b992f2e,
+    0xe60b6f47, 0x0fe3f11d, 0xe54cda54, 0x1edad891, 0xce6279cf, 0xcd3e7e6f,
+    0x1618b166, 0xfd2c1d05, 0x848fd2c5, 0xf6fb2299, 0xf523f357, 0xa6327623,
+    0x93a83531, 0x56cccd02, 0xacf08162, 0x5a75ebb5, 0x6e163697, 0x88d273cc,
+    0xde966292, 0x81b949d0, 0x4c50901b, 0x71c65614, 0xe6c6c7bd, 0x327a140a,
+    0x45e1d006, 0xc3f27b9a, 0xc9aa53fd, 0x62a80f00, 0xbb25bfe2, 0x35bdd2f6,
+    0x71126905, 0xb2040222, 0xb6cbcf7c, 0xcd769c2b, 0x53113ec0, 0x1640e3d3,
+    0x38abbd60, 0x2547adf0, 0xba38209c, 0xf746ce76, 0x77afa1c5, 0x20756060,
+    0x85cbfe4e, 0x8ae88dd8, 0x7aaaf9b0, 0x4cf9aa7e, 0x1948c25c, 0x02fb8a8c,
+    0x01c36ae4, 0xd6ebe1f9, 0x90d4f869, 0xa65cdea0, 0x3f09252d, 0xc208e69f,
+    0xb74e6132, 0xce77e25b, 0x578fdfe3, 0x3ac372e6,
+};
+struct da_bf { da_u32 P[18], S[4][256]; };
+#define da_BF_F(c, x) ((((c)->S[0][(x) >> 24] + (c)->S[1][((x) >> 16) & 0xff]) ^ (c)->S[2][((x) >> 8) & 0xff]) + (c)->S[3][(x) & 0xff])
+static void da_bf_enc(struct da_bf *c, da_u32 *xl, da_u32 *xr)
+{
+    da_u32 L = *xl, da_R = *xr, t;
+    int i;
+    for (i = 0; i < 16; i++) { L ^= c->P[i]; da_R ^= da_BF_F(c, L); t = L; L = da_R; da_R = t; }
+    t = L; L = da_R; da_R = t;
+    da_R ^= c->P[16]; L ^= c->P[17];
+    *xl = L; *xr = da_R;
+}
+static da_u32 da_bf_word(const unsigned char *d, size_t n, size_t *j)
+{
+    da_u32 t = 0;
+    int i;
+    for (i = 0; i < 4; i++, (*j)++) { if (*j >= n) *j = 0; t = (t << 8) | d[*j]; }
+    return t;
+}
+static void da_bf_expand(struct da_bf *c, const unsigned char *data, size_t dn, const unsigned char *key, size_t kn)
+{
+    size_t j = 0;
+    da_u32 l = 0, r = 0;
+    int i, k;
+    for (i = 0; i < 18; i++) c->P[i] ^= da_bf_word(key, kn, &j);
+    j = 0;
+    for (i = 0; i < 18; i += 2) {
+        if (data) { l ^= da_bf_word(data, dn, &j); r ^= da_bf_word(data, dn, &j); }
+        da_bf_enc(c, &l, &r); c->P[i] = l; c->P[i + 1] = r;
+    }
+    for (i = 0; i < 4; i++)
+        for (k = 0; k < 256; k += 2) {
+            if (data) { l ^= da_bf_word(data, dn, &j); r ^= da_bf_word(data, dn, &j); }
+            da_bf_enc(c, &l, &r); c->S[i][k] = l; c->S[i][k + 1] = r;
+        }
+}
+static const char da_bf_b64[] = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+static void da_bf_encode(char *o, const unsigned char *p, size_t n)
+{
+    const unsigned char *e = p + n;
+    while (p < e) {
+        unsigned c1 = *p++, c2;
+        *o++ = da_bf_b64[c1 >> 2];
+        c1 = (c1 & 3) << 4;
+        if (p >= e) { *o++ = da_bf_b64[c1]; break; }
+        c2 = *p++;
+        *o++ = da_bf_b64[c1 | (c2 >> 4)];
+        c1 = (c2 & 0x0f) << 2;
+        if (p >= e) { *o++ = da_bf_b64[c1]; break; }
+        c2 = *p++;
+        *o++ = da_bf_b64[c1 | (c2 >> 6)];
+        *o++ = da_bf_b64[c2 & 0x3f];
+    }
+    *o = 0;
+}
+static int da_bf_val(int c) { const char *p = c ? strchr(da_bf_b64, c) : NULL; return p ? (int)(p - da_bf_b64) : -1; }
+static int da_bf_decode(unsigned char *d, size_t n, const char *s)
+{
+    size_t k = 0;
+    while (k < n) {
+        int c1 = da_bf_val((unsigned char)s[0]), c2 = da_bf_val((unsigned char)s[1]), c3, c4;
+        if (c1 < 0 || c2 < 0) return -1;
+        d[k++] = (unsigned char)((c1 << 2) | ((c2 & 0x30) >> 4));
+        if (k >= n) break;
+        if ((c3 = da_bf_val((unsigned char)s[2])) < 0) return -1;
+        d[k++] = (unsigned char)(((c2 & 0x0f) << 4) | ((c3 & 0x3c) >> 2));
+        if (k >= n) break;
+        if ((c4 = da_bf_val((unsigned char)s[3])) < 0) return -1;
+        d[k++] = (unsigned char)(((c3 & 0x03) << 6) | c4);
+        s += 4;
+    }
+    return 0;
+}
+static char *da_bcrypt_crypt(const char *key, const char *setting, char *out, size_t outsz)
+{
+    static const unsigned char magic[] = "OrpheanBeholderScryDoubt";
+    unsigned char salt[16], ct[24];
+    da_u32 cd[6];
+    struct da_bf *c;
+    size_t kl = strlen(key), j = 0;
+    unsigned long rounds, k;
+    int i, cost;
+    char minor = setting[2];
+    if (minor != 'a' && minor != 'b' && minor != 'y') return NULL;
+    if (setting[3] != '$' || !isdigit((unsigned char)setting[4]) || !isdigit((unsigned char)setting[5]) || setting[6] != '$') return NULL;
+    cost = (setting[4] - '0') * 10 + setting[5] - '0';
+    if (cost < 4 || cost > 31 || strlen(setting + 7) < 22 || da_bf_decode(salt, 16, setting + 7)) return NULL;
+    if (outsz < 61) return NULL;
+    if (kl > 72) kl = 72;
+    kl++;   /* with the NUL */
+    c = malloc(sizeof *c);
+    if (!c) return NULL;
+    memcpy(c->P, da_bf_init, sizeof c->P);
+    memcpy(c->S, da_bf_init + 18, sizeof c->S);
+    da_bf_expand(c, salt, 16, (const unsigned char *)key, kl);
+    rounds = 1UL << cost;
+    for (k = 0; k < rounds; k++) {
+        da_bf_expand(c, NULL, 0, (const unsigned char *)key, kl);
+        da_bf_expand(c, NULL, 0, salt, 16);
+    }
+    for (i = 0; i < 6; i++) cd[i] = da_bf_word(magic, 24, &j);
+    for (k = 0; k < 64; k++) for (i = 0; i < 6; i += 2) da_bf_enc(c, &cd[i], &cd[i + 1]);
+    for (i = 0; i < 6; i++) { ct[4 * i] = cd[i] >> 24; ct[4 * i + 1] = cd[i] >> 16; ct[4 * i + 2] = cd[i] >> 8; ct[4 * i + 3] = cd[i]; }
+    memcpy(out, setting, 7);
+    da_bf_encode(out + 7, salt, 16);
+    da_bf_encode(out + 7 + 22, ct, 23);
+    da_wipe(c, sizeof *c); free(c); da_wipe(ct, sizeof ct); da_wipe(cd, sizeof cd);
+    return out;
+}
+
+/* the hash of key made the way setting says; NULL for an unknown or broken setting */
+static char *da_pw_crypt(const char *key, const char *setting, char *out, size_t outsz)
+{
+    if (setting[0] != '$' || !setting[1] || setting[2] != '$') {
+        if (setting[0] == '$' && setting[1] == '2' && setting[2] && setting[3] == '$') return da_bcrypt_crypt(key, setting, out, outsz);
+        return NULL;
+    }
+    switch (setting[1]) {
+    case 'y': return da_yescrypt_crypt(key, setting, out, outsz);
+    case '5': case '6': return da_sha_crypt(key, setting, out, outsz);
+    }
+    return NULL;
+}
+
+/* ---- doas.conf ---- */
+
+#define da_O_NOPASS 1
+#define da_O_PERSIST 2
+#define da_O_KEEPENV 4
+#define da_O_NOLOG 8
+struct da_rule {
+    int permit, opts;
+    char *ident, *target, *cmd;
+    char **args; int nargs, hasargs;
+    char **da_env; int nenv;
+    const char *file; int line;
+};
+static struct da_rule *da_rules;
+static int da_nrules;
+
+struct da_cfg { const char *file; const char *p, *end; int line, err; };
+enum { da_T_EOF, da_T_NL, da_T_LB, da_T_RB, da_T_STR, da_T_PERMIT, da_T_DENY, da_T_AS, da_T_CMD, da_T_ARGS, da_T_NOPASS, da_T_NOLOG, da_T_PERSIST, da_T_KEEPENV, da_T_SETENV };
+static const char *const da_kwords[] = { "permit", "deny", "as", "cmd", "args", "nopass", "nolog", "persist", "keepenv", "setenv" };
+
+static void da_cfg_error(struct da_cfg *c, const char *msg)
+{
+    if (!c->err) fprintf(stderr, "doas: %s:%d: %s\n", c->file, c->line, msg);
+    c->err = 1;
+}
+/* the next token, as OpenBSD's parse.y reads them: words with "quotes" and \escapes, { } and newlines */
+static int da_cfg_token(struct da_cfg *c, char **str)
+{
+    char buf[1024];
+    size_t n;
+    int quotes, escape, nonkw, c0, i;
+repeat:
+    while (c->p < c->end && (*c->p == ' ' || *c->p == '\t')) c->p++;
+    if (c->p >= c->end) return da_T_EOF;
+    c0 = (unsigned char)*c->p;
+    if (c0 == '\n') { c->p++; c->line++; return da_T_NL; }
+    if (c0 == '{') { c->p++; return da_T_LB; }
+    if (c0 == '}') { c->p++; return da_T_RB; }
+    if (c0 == '#') {
+        while (c->p < c->end && *c->p != '\n') c->p++;
+        goto repeat;
+    }
+    n = 0; quotes = escape = nonkw = 0;
+    for (;;) {
+        int ch = c->p < c->end ? (unsigned char)*c->p : -1;
+        if (ch == 0) { da_cfg_error(c, "NUL character"); c->p++; continue; }
+        if (ch == '\\') {
+            escape = !escape;
+            c->p++;
+            if (escape) continue;
+        } else if (ch == '\n') {
+            if (quotes) { da_cfg_error(c, "unterminated quotes"); }
+            if (escape) { nonkw = 1; escape = 0; c->p++; c->line++; continue; }
+            break;
+        } else if (ch < 0) {
+            if (escape) da_cfg_error(c, "unterminated escape");
+            if (quotes) da_cfg_error(c, "unterminated quotes");
+            break;
+        } else if ((ch == '{' || ch == '}' || ch == '#' || ch == ' ' || ch == '\t') && !escape && !quotes) break;
+        else if (ch == '"' && !escape) {
+            quotes = !quotes;
+            if (quotes) nonkw = 1;
+            c->p++;
+            continue;
+        } else c->p++;
+        if (n + 1 >= sizeof buf) { da_cfg_error(c, "too long line"); n = 0; }
+        buf[n++] = (char)ch;
+        escape = 0;
+    }
+    buf[n] = 0;
+    if (!n && !nonkw) goto repeat;
+    if (!nonkw) for (i = 0; i < 10; i++) if (!strcmp(buf, da_kwords[i])) return da_T_PERMIT + i;
+    *str = strdup(buf);
+    return da_T_STR;
+}
+static int da_cfg_parse(const char *file, const char *text, size_t len)
+{
+    struct da_cfg c = { file, text, text + len, 1, 0 };
+    for (;;) {
+        char *s = NULL;
+        int t = da_cfg_token(&c, &s);
+        struct da_rule r;
+        if (t == da_T_EOF) break;
+        if (t == da_T_NL) continue;
+        memset(&r, 0, sizeof r);
+        r.file = file; r.line = c.line;
+        if (t == da_T_PERMIT) r.permit = 1;
+        else if (t != da_T_DENY) { da_cfg_error(&c, "syntax error"); goto skip; }
+        for (;;) {   /* options, then the identity */
+            t = da_cfg_token(&c, &s);
+            if (t == da_T_NOPASS) r.opts |= da_O_NOPASS;
+            else if (t == da_T_PERSIST) r.opts |= da_O_PERSIST;
+            else if (t == da_T_KEEPENV) r.opts |= da_O_KEEPENV;
+            else if (t == da_T_NOLOG) r.opts |= da_O_NOLOG;
+            else if (t == da_T_SETENV) {
+                if (da_cfg_token(&c, &s) != da_T_LB) { da_cfg_error(&c, "syntax error"); goto skip; }
+                for (;;) {
+                    t = da_cfg_token(&c, &s);
+                    if (t == da_T_RB) break;
+                    if (t == da_T_NL) continue;
+                    if (t != da_T_STR) { da_cfg_error(&c, "syntax error"); goto skip; }
+                    r.da_env = realloc(r.da_env, (r.nenv + 1) * sizeof *r.da_env);
+                    r.da_env[r.nenv++] = s;
+                }
+            } else break;
+            if (!r.permit) { da_cfg_error(&c, "deny takes no options"); goto skip; }
+        }
+        if ((r.opts & da_O_NOPASS) && (r.opts & da_O_PERSIST)) { da_cfg_error(&c, "can't combine nopass and persist"); goto skip; }
+        if (t != da_T_STR) { da_cfg_error(&c, "syntax error"); goto skip; }
+        r.ident = s;
+        t = da_cfg_token(&c, &s);
+        if (t == da_T_AS) {
+            if (da_cfg_token(&c, &s) != da_T_STR) { da_cfg_error(&c, "syntax error"); goto skip; }
+            r.target = s;
+            t = da_cfg_token(&c, &s);
+        }
+        if (t == da_T_CMD) {
+            if (da_cfg_token(&c, &s) != da_T_STR) { da_cfg_error(&c, "syntax error"); goto skip; }
+            r.cmd = s;
+            t = da_cfg_token(&c, &s);
+            if (t == da_T_ARGS) {
+                r.hasargs = 1;
+                while ((t = da_cfg_token(&c, &s)) == da_T_STR) { r.args = realloc(r.args, (r.nargs + 1) * sizeof *r.args); r.args[r.nargs++] = s; }
+            }
+        }
+        if (t != da_T_NL && t != da_T_EOF) { da_cfg_error(&c, "syntax error"); goto skip; }
+        da_rules = realloc(da_rules, (da_nrules + 1) * sizeof *da_rules);
+        da_rules[da_nrules++] = r;
+        if (t == da_T_EOF) break;
+        continue;
+    skip:
+        while (t != da_T_NL && t != da_T_EOF) t = da_cfg_token(&c, &s);
+        if (t == da_T_EOF) break;
+    }
+    return c.err ? -1 : 0;
+}
+/* a config file: owned by root:root, a regular file nobody else can write, no links */
+static char *da_cfg_read(const char *path, int strict, size_t *len, int *missing)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    char *buf;
+    size_t n = 0, cap;
+    *missing = 0;
+    if (fd < 0) { if (errno == ENOENT) *missing = 1; else fprintf(stderr, "doas: %s: %s\n", path, strerror(errno)); return NULL; }
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) { fprintf(stderr, "doas: %s: not a regular file\n", path); close(fd); return NULL; }
+    if (strict) {
+        unsigned m = st.st_mode & 07777;
+        if (st.st_uid != 0 || st.st_gid != 0) { fprintf(stderr, "doas: %s: not owned by root:root\n", path); close(fd); return NULL; }
+        if (m != 0600 && m != 0640 && m != 0400 && m != 0440) { fprintf(stderr, "doas: %s: mode %04o, wants 0600 or 0640\n", path, m); close(fd); return NULL; }
+    }
+    if (st.st_size > 1 << 20) { fprintf(stderr, "doas: %s: too big\n", path); close(fd); return NULL; }
+    cap = (size_t)st.st_size + 1;
+    buf = malloc(cap);
+    for (;;) {
+        ssize_t r;
+        if (n + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+        r = read(fd, buf + n, cap - n - 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        n += r;
+    }
+    close(fd);
+    buf[n] = 0;
+    *len = n;
+    return buf;
+}
+static int da_name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+/* /etc/doas.conf, then the .conf files of /etc/doas.d in order; at least one of them */
+static int da_load_config(void)
+{
+    size_t len;
+    int missing, any = 0;
+    char *t = da_cfg_read(da_DOAS_CONF, 1, &len, &missing);
+    if (t) { any = 1; if (da_cfg_parse(da_DOAS_CONF, t, len) < 0) return -1; }
+    else if (!missing) return -1;
+    {
+        int dfd = open(da_DOAS_CONFD, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat st;
+        if (dfd >= 0) {
+            DIR *d;
+            struct dirent *e;
+            char **names = NULL;
+            int nn = 0, i;
+            if (fstat(dfd, &st) < 0 || st.st_uid != 0 || (st.st_mode & 022)) { fprintf(stderr, "doas: %s: must be root's and not writable by others\n", da_DOAS_CONFD); close(dfd); return -1; }
+            close(dfd);
+            if ((d = opendir(da_DOAS_CONFD))) {
+                while ((e = readdir(d))) {
+                    size_t l = strlen(e->d_name);
+                    if (e->d_name[0] == '.' || l < 6 || strcmp(e->d_name + l - 5, ".conf")) continue;
+                    names = realloc(names, (nn + 1) * sizeof *names);
+                    names[nn++] = strdup(e->d_name);
+                }
+                closedir(d);
+            }
+            if (nn) qsort(names, nn, sizeof *names, da_name_cmp);
+            for (i = 0; i < nn; i++) {
+                char *p = malloc(strlen(da_DOAS_CONFD) + strlen(names[i]) + 2);
+                sprintf(p, "%s/%s", da_DOAS_CONFD, names[i]);
+                if (!(t = da_cfg_read(p, 1, &len, &missing))) { if (!missing) return -1; continue; }
+                any = 1;
+                if (da_cfg_parse(p, t, len) < 0) return -1;
+            }
+        }
+    }
+    if (!any) { fprintf(stderr, "doas: no %s\n", da_DOAS_CONF); return -1; }
+    return 0;
+}
+
+/* ---- users and groups ---- */
+
+struct da_user { char *name, *dir, *shell, *passwd; uid_t uid; gid_t gid; };
+static int da_user_from(struct passwd *pw, struct da_user *u)
+{
+    if (!pw) return -1;
+    u->name = strdup(pw->pw_name); u->dir = strdup(pw->pw_dir); u->shell = strdup(pw->pw_shell && *pw->pw_shell ? pw->pw_shell : "/bin/sh");
+    u->passwd = strdup(pw->pw_passwd ? pw->pw_passwd : "");
+    u->uid = pw->pw_uid; u->gid = pw->pw_gid;
+    return 0;
+}
+static int da_parse_id(const char *s, unsigned long *out)
+{
+    char *e;
+    if (!*s || !isdigit((unsigned char)*s)) return -1;
+    *out = strtoul(s, &e, 10);
+    return *e || *out > 0xfffffffeUL ? -1 : 0;
+}
+static int da_user_by(const char *s, struct da_user *u)
+{
+    unsigned long id;
+    if (!da_user_from(getpwnam(s), u)) return 0;
+    if (!da_parse_id(s, &id)) return da_user_from(getpwuid((uid_t)id), u);
+    return -1;
+}
+/* every group with name as a member, and its own: what initgroups gives */
+static gid_t *da_groups_of(const char *name, gid_t gid, int *n)
+{
+    size_t len;
+    int missing, k;
+    gid_t *g = malloc(sizeof *g);
+    char *t = NULL, *line, *next;
+    *n = 0;
+    g[(*n)++] = gid;
+    {
+        int fd = open("/etc/group", O_RDONLY | O_CLOEXEC);
+        struct stat st;
+        (void)missing;
+        if (fd >= 0 && fstat(fd, &st) == 0) {
+            t = malloc((size_t)st.st_size + 1);
+            len = 0;
+            for (;;) { ssize_t r = read(fd, t + len, (size_t)st.st_size - len); if (r <= 0) break; len += r; if (len >= (size_t)st.st_size) break; }
+            t[len] = 0;
+        }
+        if (fd >= 0) close(fd);
+    }
+    if (!t) return g;
+    for (line = t; line && *line; line = next) {
+        char *f[4], *mem, *m;
+        int i;
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        for (i = 0, f[0] = line; i < 3; i++) { char *c = strchr(f[i], ':'); if (!c) break; *c = 0; f[i + 1] = c + 1; }
+        if (i < 3) continue;
+        mem = f[3];
+        for (m = strtok(mem, ","); m; m = strtok(NULL, ",")) {
+            if (strcmp(m, name)) continue;
+            {
+                unsigned long id;
+                if (da_parse_id(f[2], &id)) break;
+                for (k = 0; k < *n; k++) if (g[k] == (gid_t)id) break;
+                if (k == *n) { g = realloc(g, (*n + 1) * sizeof *g); g[(*n)++] = (gid_t)id; }
+            }
+            break;
+        }
+    }
+    free(t);
+    return g;
+}
+
+/* ---- rules ---- */
+
+static int da_ident_matches(const char *ident, uid_t uid, gid_t *groups, int ng)
+{
+    unsigned long id;
+    int i;
+    if (ident[0] == ':') {
+        struct group *gr = getgrnam(ident + 1);
+        gid_t want;
+        if (gr) want = gr->gr_gid;
+        else if (!da_parse_id(ident + 1, &id)) want = (gid_t)id;
+        else return 0;
+        for (i = 0; i < ng; i++) if (groups[i] == want) return 1;
+        return 0;
+    }
+    {
+        struct passwd *pw = getpwnam(ident);
+        if (pw) return pw->pw_uid == uid;
+        return !da_parse_id(ident, &id) && (uid_t)id == uid;
+    }
+}
+static int da_target_matches(const char *target, uid_t t)
+{
+    struct passwd *pw;
+    unsigned long id;
+    if (!target) target = "root";
+    if ((pw = getpwnam(target))) return pw->pw_uid == t;
+    return !da_parse_id(target, &id) && (uid_t)id == t;
+}
+/* the last rule that matches decides */
+static struct da_rule *da_match(uid_t uid, gid_t *groups, int ng, uid_t target, const char *cmd, char **args, int nargs)
+{
+    struct da_rule *last = NULL;
+    int i, k;
+    for (i = 0; i < da_nrules; i++) {
+        struct da_rule *r = &da_rules[i];
+        if (!da_ident_matches(r->ident, uid, groups, ng)) continue;
+        if (!da_target_matches(r->target, target)) continue;
+        if (r->cmd) {
+            if (strcmp(r->cmd, cmd)) continue;
+            if (r->hasargs) {
+                if (r->nargs != nargs) continue;
+                for (k = 0; k < nargs; k++) if (strcmp(r->args[k], args[k])) break;
+                if (k < nargs) continue;
+            }
+        }
+        last = r;
+    }
+    return last;
+}
+
+/* ---- log ---- */
+
+static void da_dlog(int pri, const char *fmt, ...)
+{
+    char msg[1024], line[1200];
+    struct sockaddr_un sa;
+    va_list ap;
+    int fd, n;
+    va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
+    n = snprintf(line, sizeof line, "<%d>doas[%d]: %s", (10 << 3) | pri, (int)getpid(), msg);   /* authpriv */
+    if ((fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0)) < 0) return;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    strcpy(sa.sun_path, da_DOAS_LOG);
+    sendto(fd, line, n, 0, (struct sockaddr *)&sa, sizeof sa);
+    close(fd);
+}
+
+/* ---- persist: a timestamp in /run/doas for this terminal's session ---- */
+
+static int da_ts_name(char *out, size_t n, uid_t uid)
+{
+    char buf[1024], path[64], *p;
+    unsigned long tty = 0;
+    unsigned long long start = 0;
+    pid_t sid = getsid(0);
+    int fd, i;
+    ssize_t r;
+    /* the controlling terminal: field 7 of /proc/self/stat */
+    if ((fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC)) < 0) return -1;
+    r = read(fd, buf, sizeof buf - 1); close(fd);
+    if (r <= 0) return -1;
+    buf[r] = 0;
+    if (!(p = strrchr(buf, ')'))) return -1;
+    for (i = 2; i < 7 && p; i++) p = strchr(p + 1, ' ');
+    if (!p) return -1;
+    tty = strtoul(p + 1, NULL, 10);
+    if (!tty || sid <= 0) return -1;
+    /* when the session leader started, so a new session with the same number is another session */
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)sid);
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) return -1;
+    r = read(fd, buf, sizeof buf - 1); close(fd);
+    if (r <= 0) return -1;
+    buf[r] = 0;
+    if (!(p = strrchr(buf, ')'))) return -1;
+    for (i = 2; i < 22 && p; i++) p = strchr(p + 1, ' ');
+    if (!p) return -1;
+    start = strtoull(p + 1, NULL, 10);
+    snprintf(out, n, "%u-%lu-%d-%llu", (unsigned)uid, tty, (int)sid, start);
+    return 0;
+}
+static int da_boot_id(char *out)
+{
+    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    ssize_t r;
+    if (fd < 0) return -1;
+    r = read(fd, out, 36); close(fd);
+    if (r != 36) return -1;
+    out[36] = 0;
+    return 0;
+}
+static long long da_boottime(void) { struct timespec ts; if (clock_gettime(CLOCK_BOOTTIME, &ts) < 0) return -1; return ts.tv_sec; }
+static int da_ts_dir(void)
+{
+    struct stat st;
+    int fd;
+    if (mkdir(da_DOAS_TSDIR, 0700) < 0 && errno != EEXIST) return -1;
+    if ((fd = open(da_DOAS_TSDIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0) return -1;
+    if (fstat(fd, &st) < 0 || st.st_uid != 0 || (st.st_mode & 077)) { close(fd); return -1; }
+    return fd;
+}
+static int da_ts_valid(uid_t uid)
+{
+    char name[128], b[96], id[37];
+    int dfd, fd, ok = 0;
+    struct stat st;
+    if (da_ts_name(name, sizeof name, uid) < 0 || da_boot_id(id) < 0 || (dfd = da_ts_dir()) < 0) return 0;
+    fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    close(dfd);
+    if (fd < 0) return 0;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 077)) {
+        ssize_t r = read(fd, b, sizeof b - 1);
+        if (r > 37) {
+            long long t, now = da_boottime();
+            b[r] = 0;
+            t = strtoll(b + 37, NULL, 10);
+            if (!strncmp(b, id, 36) && b[36] == ' ' && now >= t && now - t < da_DOAS_PERSIST_SECS) ok = 1;
+        }
+    }
+    close(fd);
+    return ok;
+}
+static void da_ts_set(uid_t uid)
+{
+    char name[128], tmp[160], id[37], b[96];
+    int dfd, fd, n;
+    if (da_ts_name(name, sizeof name, uid) < 0 || da_boot_id(id) < 0 || (dfd = da_ts_dir()) < 0) return;
+    snprintf(tmp, sizeof tmp, ".%s.%d", name, (int)getpid());
+    fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        n = snprintf(b, sizeof b, "%s %lld\n", id, da_boottime());
+        if (write(fd, b, n) == n && renameat(dfd, tmp, dfd, name) == 0) ;
+        else unlinkat(dfd, tmp, 0);
+        close(fd);
+    }
+    close(dfd);
+}
+static void da_ts_clear(uid_t uid)
+{
+    char name[128];
+    int dfd;
+    if (da_ts_name(name, sizeof name, uid) < 0 || (dfd = da_ts_dir()) < 0) return;
+    unlinkat(dfd, name, 0);
+    close(dfd);
+}
+
+/* ---- the password ---- */
+
+static volatile int da_got_sig;
+static void da_on_sig(int s) { da_got_sig = s; }
+static char *da_read_password(const char *prompt)
+{
+    struct termios old, t;
+    struct sigaction sa, o[5];
+    static const int sigs[5] = { SIGINT, SIGHUP, SIGQUIT, SIGTERM, SIGTSTP };
+    char *buf = malloc(1024);
+    size_t n = 0;
+    int fd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC), i, echo_off = 0;
+    if (fd < 0) { free(buf); return NULL; }
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = da_on_sig;
+    for (i = 0; i < 5; i++) sigaction(sigs[i], &sa, &o[i]);
+    if (tcgetattr(fd, &old) == 0) { t = old; t.c_lflag &= ~(ECHO | ECHONL); t.c_lflag |= ICANON; tcsetattr(fd, TCSAFLUSH, &t); echo_off = 1; }
+    write(fd, prompt, strlen(prompt));
+    for (;;) {
+        char c;
+        ssize_t r = read(fd, &c, 1);
+        if (r < 0 && errno == EINTR && !da_got_sig) continue;
+        if (r <= 0 || da_got_sig || c == '\n' || c == '\r') break;
+        if (n < 1023) buf[n++] = c;
+    }
+    buf[n] = 0;
+    if (echo_off) tcsetattr(fd, TCSAFLUSH, &old);
+    write(fd, "\n", 1);
+    close(fd);
+    for (i = 0; i < 5; i++) sigaction(sigs[i], &o[i], NULL);
+    if (da_got_sig) { da_wipe(buf, 1024); free(buf); kill(getpid(), da_got_sig); _exit(1); }
+    return buf;
+}
+/* the hash of the user's password: /etc/shadow, or passwd when there is none */
+static char *da_stored_hash(struct da_user *u)
+{
+    int fd = open(da_DOAS_SHADOW, O_RDONLY | O_CLOEXEC);
+    char *res = NULL;
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size < (1 << 24)) {
+            char *t = malloc((size_t)st.st_size + 1), *line, *next;
+            size_t len = 0;
+            for (;;) { ssize_t r = read(fd, t + len, (size_t)st.st_size - len); if (r <= 0) break; len += r; if (len >= (size_t)st.st_size) break; }
+            t[len] = 0;
+            for (line = t; line && *line; line = next) {
+                char *c1, *c2;
+                next = strchr(line, '\n');
+                if (next) *next++ = 0;
+                if (!(c1 = strchr(line, ':'))) continue;
+                *c1 = 0;
+                if (strcmp(line, u->name)) continue;
+                if ((c2 = strchr(c1 + 1, ':'))) *c2 = 0;
+                res = strdup(c1 + 1);
+                break;
+            }
+            da_wipe(t, len); free(t);
+        }
+        close(fd);
+    }
+    if (!res && u->passwd[0] == '$') res = strdup(u->passwd);
+    return res;
+}
+static int da_authenticate(struct da_user *u)
+{
+    char prompt[160], host[65], out[256], *pw, *hash, *h;
+    int ok = 0;
+    size_t a, b, i;
+    unsigned char diff = 0;
+    if (gethostname(host, sizeof host) < 0) strcpy(host, "?");
+    host[sizeof host - 1] = 0;
+    host[strcspn(host, ".")] = 0;
+    snprintf(prompt, sizeof prompt, "doas (%.32s@%.32s) password: ", u->name, host);
+    if (!(pw = da_read_password(prompt))) return -1;
+    hash = da_stored_hash(u);
+    /* a locked account (! or *), or no password at all: no way in */
+    if (hash && hash[0] == '$' && (h = da_pw_crypt(pw, hash, out, sizeof out))) {
+        a = strlen(h); b = strlen(hash);
+        diff = a != b;
+        for (i = 0; i < a && i < b; i++) diff |= (unsigned char)(h[i] ^ hash[i]);
+        ok = !diff;
+    }
+    da_wipe(pw, strlen(pw)); free(pw);
+    da_wipe(out, sizeof out);
+    if (hash) { da_wipe(hash, strlen(hash)); free(hash); }
+    return ok;
+}
+
+/* ---- the environment of the command ---- */
+
+struct da_env { char **v; int n; };
+static void da_env_set(struct da_env *e, const char *name, const char *val)
+{
+    size_t l = strlen(name);
+    int i;
+    char *s;
+    if (!val) return;
+    s = malloc(l + strlen(val) + 2);
+    sprintf(s, "%s=%s", name, val);
+    for (i = 0; i < e->n; i++) if (!strncmp(e->v[i], name, l) && e->v[i][l] == '=') { e->v[i] = s; return; }
+    e->v = realloc(e->v, (e->n + 2) * sizeof *e->v);
+    e->v[e->n++] = s; e->v[e->n] = NULL;
+}
+static void da_env_unset(struct da_env *e, const char *name)
+{
+    size_t l = strlen(name);
+    int i;
+    for (i = 0; i < e->n; i++) if (!strncmp(e->v[i], name, l) && e->v[i][l] == '=') { e->v[i] = e->v[--e->n]; e->v[e->n] = NULL; return; }
+}
+static char **da_make_env(struct da_rule *r, struct da_user *me, struct da_user *t, const char *userpath)
+{
+    struct da_env e = { NULL, 0 };
+    static const char *const keep[] = { "DISPLAY", "WAYLAND_DISPLAY", "TERM", NULL };
+    int i;
+    e.v = calloc(1, sizeof *e.v);
+    if (r->opts & da_O_KEEPENV) {
+        for (i = 0; environ[i]; i++) {
+            char *eq = strchr(environ[i], '=');
+            if (eq) { char *n = strndup(environ[i], eq - environ[i]); da_env_set(&e, n, eq + 1); free(n); }
+        }
+    }
+    for (i = 0; keep[i]; i++) da_env_set(&e, keep[i], getenv(keep[i]));
+    /* a rule limited to one command gets the safe PATH: the user's could run their programs as the target */
+    if (r->cmd) da_env_set(&e, "PATH", da_DOAS_SAFEPATH);
+    else da_env_set(&e, "PATH", userpath && *userpath ? userpath : da_DOAS_SAFEPATH);
+    da_env_set(&e, "DOAS_USER", me->name);
+    da_env_set(&e, "HOME", t->dir);
+    da_env_set(&e, "LOGNAME", t->name);
+    da_env_set(&e, "USER", t->name);
+    da_env_set(&e, "SHELL", t->shell);
+    for (i = 0; i < r->nenv; i++) {
+        const char *s = r->da_env[i], *eq = strchr(s, '=');
+        if (s[0] == '-') { da_env_unset(&e, s + 1); continue; }
+        if (!eq) { da_env_set(&e, s, getenv(s)); if (!getenv(s)) da_env_unset(&e, s); continue; }
+        {
+            char *name = strndup(s, eq - s);
+            const char *val = eq + 1;
+            if (val[0] == '$') { val = getenv(val + 1); if (!val) { da_env_unset(&e, name); free(name); continue; } }
+            da_env_set(&e, name, val);
+            free(name);
+        }
+    }
+    return e.v;
+}
+
+/* ---- main ---- */
+
+static __attribute__((noreturn)) void da_usage(void)
+{
+    fprintf(stderr, "usage: doas [-Lns] [-C config] [-u user] command [arg ...]\n");
+    exit(1);
+}
+static int da_find_exec(const char *cmd, const char *path, char *out, size_t n)
+{
+    const char *p, *e;
+    if (strchr(cmd, '/')) { snprintf(out, n, "%s", cmd); return 0; }
+    for (p = path;; p = e + 1) {
+        struct stat st;
+        e = strchr(p, ':'); if (!e) e = p + strlen(p);
+        if (e > p) {
+            snprintf(out, n, "%.*s/%s", (int)(e - p), p, cmd);
+            if (stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, X_OK) == 0) return 0;
+        }
+        if (!*e) break;
+    }
+    return -1;
+}
+
+static int t_doas(int argc, char **argv)
+{
+    const char *conf = NULL, *target_name = "root", *userpath;
+    int sflag = 0, nflag = 0, Lflag = 0, i, ng, nargs;
+    uid_t uid = getuid();
+    gid_t gid = getgid(), groups[256], *tgroups;
+    struct da_user me, target;
+    struct da_rule *r;
+    char **cmdargv, path[4096], cwd[4096];
+    char *shargv[2];
+    mode_t mask;
+
+    /* 0, 1 and 2 open: nothing of ours may land on them */
+    for (i = 0; i < 3; i++) if (fcntl(i, F_GETFD, 0) < 0) { int fd = open("/dev/null", O_RDWR); if (fd != i) _exit(1); }
+
+    for (i = 1; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        const char *a = argv[i] + 1;
+        if (!strcmp(argv[i], "--")) { i++; break; }
+        for (; *a; a++) {
+            switch (*a) {
+            case 'C': case 'u': {
+                const char *v = a[1] ? a + 1 : (i + 1 < argc ? argv[++i] : NULL);
+                if (!v) da_usage();
+                if (*a == 'C') conf = v; else target_name = v;
+                goto nextarg;
+            }
+            case 'L': Lflag = 1; break;
+            case 'n': nflag = 1; break;
+            case 's': sflag = 1; break;
+            default: da_usage();
+            }
+        }
+    nextarg:;
+    }
+    cmdargv = argv + i;
+    nargs = argc - i;
+
+    if (conf && (sflag || Lflag || nflag)) da_usage();
+    if (conf) {
+        /* only check: as the user, so this reads nothing the user could not */
+        size_t len;
+        int missing;
+        char *t;
+        if (setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0) { fprintf(stderr, "doas: cannot drop privileges\n"); return 1; }
+        if (!(t = da_cfg_read(conf, 0, &len, &missing))) { if (missing) fprintf(stderr, "doas: %s: %s\n", conf, strerror(ENOENT)); return 1; }
+        if (da_cfg_parse(conf, t, len) < 0) return 1;
+        if (!nargs) return 0;
+        if (da_user_by(target_name, &target) < 0) { fprintf(stderr, "doas: unknown user %s\n", target_name); return 1; }
+        ng = getgroups(255, groups);
+        if (ng < 0) ng = 0;
+        groups[ng++] = gid;
+        r = da_match(uid, groups, ng, target.uid, cmdargv[0], cmdargv + 1, nargs - 1);
+        if (r && r->permit) { printf("permit%s\n", (r->opts & da_O_NOPASS) ? " nopass" : ""); return 0; }
+        printf("deny\n");
+        return 1;
+    }
+
+    if (geteuid() != 0) { fprintf(stderr, "doas: not installed setuid root\n"); return 1; }
+    if (setresgid(-1, 0, -1) < 0) { fprintf(stderr, "doas: cannot take group root\n"); return 1; }   /* what we make is root:root */
+    if (da_user_from(getpwuid(uid), &me) < 0) { fprintf(stderr, "doas: who are you?\n"); return 1; }
+    if (Lflag) { if (nargs || sflag) da_usage(); da_ts_clear(uid); return 0; }
+    if (sflag) {
+        const char *sh = getenv("SHELL");
+        if (nargs) da_usage();
+        shargv[0] = (char *)(sh && *sh ? sh : me.shell); shargv[1] = NULL;
+        cmdargv = shargv; nargs = 1;
+    }
+    if (!nargs) da_usage();
+    if (da_user_by(target_name, &target) < 0) { fprintf(stderr, "doas: unknown user %s\n", target_name); return 1; }
+    if (da_load_config() < 0) return 1;
+
+    ng = getgroups(255, groups);
+    if (ng < 0) ng = 0;
+    groups[ng++] = gid;
+    r = da_match(uid, groups, ng, target.uid, cmdargv[0], cmdargv + 1, nargs - 1);
+    if (!r || !r->permit) {
+        da_dlog(5, "command not permitted for %s: %s", me.name, cmdargv[0]);
+        fprintf(stderr, "doas: Operation not permitted\n");
+        return 1;
+    }
+    if (!(r->opts & da_O_NOPASS)) {
+        int persisted = (r->opts & da_O_PERSIST) && da_ts_valid(uid);
+        if (!persisted) {
+            if (nflag) { fprintf(stderr, "doas: Authentication required\n"); return 1; }
+            int a = da_authenticate(&me);
+            if (a < 0) { fprintf(stderr, "doas: a tty is required\n"); return 1; }
+            if (!a) {
+                da_dlog(5, "failed auth for %s", me.name);
+                sleep(2);
+                fprintf(stderr, "doas: Authentication failed\n");
+                return 1;
+            }
+            if (r->opts & da_O_PERSIST) da_ts_set(uid);
+        }
+    }
+    userpath = getenv("PATH");
+    {
+        char **envp = da_make_env(r, &me, &target, userpath);
+        const char *lookpath = r->cmd ? da_DOAS_SAFEPATH : (userpath && *userpath ? userpath : da_DOAS_SAFEPATH);
+        if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "(failed)");
+        if (!(r->opts & da_O_NOLOG)) {
+            char line[512];
+            size_t k = 0;
+            int a;
+            line[0] = 0;
+            for (a = 0; a < nargs && k < sizeof line - 2; a++) k += snprintf(line + k, sizeof line - k, "%s%s", a ? " " : "", cmdargv[a]);
+            da_dlog(6, "%s ran command %s as %s from %s", me.name, line, target.name, cwd);
+        }
+        /* become the target: groups, then the group, then the user, and check it took */
+        tgroups = da_groups_of(target.name, target.gid, &ng);
+        if (setgroups(ng, tgroups) < 0 || setresgid(target.gid, target.gid, target.gid) < 0 || setresuid(target.uid, target.uid, target.uid) < 0) {
+            fprintf(stderr, "doas: cannot become %s: %s\n", target.name, strerror(errno));
+            return 1;
+        }
+        if ((uid_t)getuid() != target.uid || (uid_t)geteuid() != target.uid || (gid_t)getgid() != target.gid || (gid_t)getegid() != target.gid) { fprintf(stderr, "doas: cannot become %s\n", target.name); return 1; }
+        if (target.uid != 0 && (setresuid(0, 0, 0) == 0)) { fprintf(stderr, "doas: privileges were not dropped\n"); return 1; }
+        mask = umask(0); umask(mask);
+        if (da_find_exec(cmdargv[0], lookpath, path, sizeof path) < 0) { fprintf(stderr, "doas: %s: command not found\n", cmdargv[0]); return 1; }
+        execve(path, cmdargv, envp);
+        fprintf(stderr, "doas: %s: %s\n", cmdargv[0], strerror(errno));
+        return errno == ENOENT ? 127 : 126;
+    }
+}
+
 /* ==== sh: the shell ==== */
 /* a POSIX shell in rifle. words are kept as their source text in the tree and expanded when they run, the way the
  * standard describes it: tilde, parameters, command substitution and arithmetic, then field splitting, pathnames and
@@ -17562,6 +21558,9 @@ static const struct applet applets[] = {
     { "dd", t_dd, "[OPERAND]...", "Copy a file, converting and formatting according to the operands." },
     { "deallocvt", t_deallocvt, "[N]...", "Free unused virtual terminals, or the given ones." },
     { "df", t_df, "[OPTION]... [FILE]...", "Show information about the file system on which each FILE resides." },
+    { "doas", t_doas, "[-Lns] [-C config] [-u user] command [arg]...", "Run a command as another user; installed setuid root as a copy named doas." },
+    { "make", t_make, "[OPTION]... [TARGET]...", "Make targets from the rules of a makefile, as GNU make does." },
+    { "gmake", t_make, "[OPTION]... [TARGET]...", "Make targets from the rules of a makefile, as GNU make does." },
     { "sh", t_sh, "[-abCefhimnuvx] [-o option] [-c command | -s | file] [arg]...", "A POSIX shell; not installed as sh by --install." },
     { "shred", t_shred, "[OPTION]... FILE...", "Overwrite a file repeatedly to hide its contents, and optionally delete it." },
     { "csplit", t_csplit, "[OPTION]... FILE PATTERN...", "Split FILE into context-determined pieces." },
@@ -17717,6 +21716,7 @@ static int install_links(const char *dir)
     }
     for (i = 0; i < NAPPLETS; i++) {
         if (!strcmp(applets[i].name, "sh")) continue;   /* the shell is linked by hand until it replaces the system's */
+        if (!strcmp(applets[i].name, "doas")) continue; /* doas is a setuid copy, not a link to this */
         snprintf(link_path, sizeof link_path, "%s/%s", dir, applets[i].name);
         unlink(link_path);
         if (symlink(target, link_path) < 0) { perr("cannot make '%s'", link_path); st = 1; }
@@ -17729,6 +21729,16 @@ int main(int argc, char **argv)
     const char *name = base_of(argv[0]);
     const struct applet *a;
     int rc;
+    {   /* run setuid (the copy installed as doas): under any other name, be the user again before anything */
+        uid_t ru = getuid();
+        gid_t rg = getgid();
+        if ((geteuid() != ru || getegid() != rg) && strcmp(name, "doas")) {
+            if (setresgid(rg, rg, rg) < 0 || setresuid(ru, ru, ru) < 0 || geteuid() != ru || getegid() != rg) {
+                write(2, "rifle: cannot drop privileges\n", 30);
+                _exit(1);
+            }
+        }
+    }
     if (!strcmp(name, "rifle")) {
         /* run as itself, not through a link: a few things of its own, and "rifle tool args" for trying one out */
         if (argc >= 2 && !strcmp(argv[1], "--list")) { int i; for (i = 0; i < NAPPLETS; i++) puts(applets[i].name); return finish_stdout(); }

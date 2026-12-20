@@ -10,4 +10,5 @@ $CC -std=gnu11 -O2 -Wall -Wextra -Wno-missing-field-initializers -Wno-empty-body
     -o rifle rifle.c
 rm -rf bin && mkdir bin
 ./rifle --install bin
-ln -s "$PWD/rifle" bin/sh   # the shell: not one of the links --install makes
+ln -s "$PWD/rifle" bin/sh     # the shell and doas: not among the links --install makes
+ln -s "$PWD/rifle" bin/doas   # (doas is installed as a setuid copy; this one is for doas -C in the tests)

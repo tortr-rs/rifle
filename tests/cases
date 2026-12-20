@@ -2082,3 +2082,42 @@ $X sh -c 'true && fi' 2>/dev/null; echo $?
 $X sh -c 'echo [ x ] [a'
 $X sh -c 'for i in 1 2 3; do x=$(echo $i 2>&1 >/dev/null); done; echo "[$x]"'
 printf 'x' > f; chmod +x f; $X install -o $(id -un) -m 4755 f g; ls -l g | cut -c1-10
+# doas -C: the rules, checked against opendoas (as the user: -C reads the file without privileges)
+printf '%s\n' 'permit USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c 
+printf '%s\n' 'deny USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit persist USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX as root cmd ls' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX as root cmd ls' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c cat
+printf '%s\n' 'permit nopass USERX cmd ls args -l' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls -l
+printf '%s\n' 'permit nopass USERX cmd ls args -l' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX cmd ls args' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX cmd ls args' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls -a
+printf '%s\n' 'permit :wheel' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit :nosuchgroup' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX\ndeny USERX cmd rm' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c rm x
+printf '%s\n' 'permit nopass USERX\ndeny USERX cmd rm' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'deny USERX\npermit nopass USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX as nobody' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX as root' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c -u nobody ls
+printf '%s\n' 'permit nopass USERX as nobody' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c -u nobody ls
+printf '%s\n' 'permit nopass 1000' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit keepenv setenv { FOO BAR=1 -BAZ } USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit setenv { A=$HOME } nopass USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' '# comment line\npermit nopass USERX # trailing\n\n' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass "USERX"' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX cmd "ls"' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass persist USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'deny nopass USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit USERX as' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit USERX cmd' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'pemit USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit USERX extra' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit setenv FOO USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX cmd "/bin/ls"' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c /bin/ls
+printf '%s\n' 'permit nopass "nopass"' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit "unterminated' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX\npermit USERX cmd ls' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
+printf '%s\n' 'permit nopass USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c -s ls

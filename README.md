@@ -53,4 +53,28 @@ echo, printf, test and [ are rifle's own, run in the shell's process. A command 
 itself (ls, cat, sort...) runs in the forked child without an exec. The tests compare it against bash as sh;
 it passes OpenRC's own scripts (gendepends.sh gives the same output as under bash) and Chamesle's tools.
 
+make
+----
+
+`make` and `gmake` are GNU make's language: explicit, pattern, static pattern and suffix rules and the built-in
+ones, every assignment (= := ::= ?= += != define), target-specific variables, the functions, conditionals, include
+(and remaking a missing include), .POSIX, -j and the usual options, with GNU's messages word for word.
+tests/make.sh runs tests/make-cases under GNU make and under rifle's, comparing stdout, stderr and the exit status.
+dwm and st build the same as with GNU make at every step. Not yet: the jobserver, vpath, .SECONDEXPANSION,
+.ONESHELL, archive members.
+
+doas
+----
+
+OpenBSD's doas: doas.conf(5) rules from /etc/doas.conf and /etc/doas.d/*.conf, refused unless root:root, mode
+0600 or 0640, no links. Passwords from /etc/shadow, checked here: yescrypt, SHA-512 and SHA-256 crypt, bcrypt.
+persist per terminal session in /run/doas, -u -s -n -L -C, syslog. It is not one of the links: it is a copy of
+rifle, setuid, named doas:
+
+    install -o root -g root -m 4755 rifle /usr/bin/doas
+
+Run setuid under any other name (a link to that copy called cat, or "rifle sh"), rifle drops back to the user
+before it does anything else, so only doas ever runs as root. A rule with cmd gets a fixed safe PATH; the others
+keep yours. tests/cases checks doas -C against OpenBSD's doas (opendoas).
+
 attic/ has the first version, 29 tools in assembly.

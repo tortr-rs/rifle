@@ -1,0 +1,184 @@
+# rules and recipes
+printf 'all:\n\techo hello\n' > Makefile; $X make
+printf 'all:\n\t@echo silent\n' > Makefile; $X make
+printf 'all: a b\n\t@echo all\na:\n\t@echo a\nb:\n\t@echo b\n' > Makefile; $X make
+printf 'all: a b\n\t@echo all\na:\n\t@echo a\nb:\n\t@echo b\n' > Makefile; $X make b a
+printf 'first:\n\t@echo first\nsecond:\n\t@echo second\n' > Makefile; $X make
+printf 'x: ; @echo semicolon recipe\n' > Makefile; $X make
+printf 'all:\n\t@echo one\n\t@echo two\n\n\t@echo after blank\n' > Makefile; $X make
+printf 'all:\n\t@echo a \\\n\tb \\\n\tc\n' > Makefile; $X make
+printf 'all:\n\techo "multi \\\n\tline"\n' > Makefile; $X make
+printf 'all:\n# comment in recipe\n\t@echo ok\n' > Makefile; $X make
+printf 'all:\n\t@false\n\t@echo never\n' > Makefile; $X make
+printf 'all:\n\t-@false\n\t@echo after ignored\n' > Makefile; $X make
+printf 'all:\n\t@exit 3\n' > Makefile; $X make
+printf 'all:\n\t@false\n' > Makefile; $X make -i
+printf 'a: b c\n\t@echo a\nb:\n\t@false\nc:\n\t@echo c\n' > Makefile; $X make -k
+printf 'a: b c\n\t@echo a\nb:\n\t@false\nc:\n\t@echo c\n' > Makefile; $X make
+printf 'all: missing\n\t@echo x\n' > Makefile; $X make
+printf 'all:\n\t@echo x\n' > Makefile; $X make nosuchtarget
+printf 'all: missing other\n\t@echo x\nother:\n\t@echo other\n' > Makefile; $X make -k
+$X make
+printf 'x:\n' > Makefile; $X make
+printf 'all: x\nx:\n' > Makefile; $X make
+printf 'f:\n\ttouch f\n' > Makefile; $X make; $X make
+printf 'all: f\nf:\n\ttouch f\n' > Makefile; $X make; $X make
+printf 'f: g\n\tcp g f\n' > Makefile; echo 1 > g; $X make; $X make; sleep 0.02; echo 2 > g; $X make; cat f
+printf 'f: g\n\t@echo build f\n\t@touch f\ng:\n\t@echo build g\n\t@touch g\n' > Makefile; $X make; $X make; touch g; $X make
+printf 'f: g\n\t@echo build\n\t@touch f\n' > Makefile; touch g; touch f; $X make; $X make -B
+printf 'all: ; @echo $$$$ | grep -c .\n' > Makefile; $X make
+printf 'a: b\n\t@echo a\nb: a\n\t@echo b\n' > Makefile; $X make
+printf 'all:\n\t@echo out\n' > Makefile; $X make -n
+printf 'all:\n\techo out\n\t@echo silent\n\t+@echo forced\n' > Makefile; $X make -n
+printf 'all:\n\techo out\n' > Makefile; $X make -s
+printf '.SILENT:\nall:\n\techo out\n' > Makefile; $X make
+printf '.SILENT: a\nall: a b\na:\n\techo a\nb:\n\techo b\n' > Makefile; $X make
+printf '.IGNORE:\nall:\n\tfalse\n\t@echo next\n' > Makefile; $X make
+printf 'clean:\n\t@echo cleaning\n.PHONY: clean\n' > Makefile; touch clean; $X make clean
+printf 'clean:\n\t@echo cleaning\n' > Makefile; touch clean; $X make clean
+printf 'all: x y\nx y:\n\t@echo making $@\n' > Makefile; $X make
+printf 'all:\n\t@echo $@ $(MAKELEVEL)\n' > Makefile; $X make
+printf '.DEFAULT_GOAL := two\none:\n\t@echo one\ntwo:\n\t@echo two\n' > Makefile; $X make
+printf 'one:\n\t@echo one\n.DEFAULT_GOAL = two\ntwo:\n\t@echo two\n' > Makefile; $X make
+printf '.hidden:\n\t@echo h\nreal:\n\t@echo r\n' > Makefile; $X make
+printf 'x: | dir\n\t@echo x\ndir:\n\t@echo dir\n\t@mkdir dir\n' > Makefile; $X make; $X make; touch dir; $X make
+printf 'all:\n\t@echo a\nall:\n\t@echo b\n' > Makefile; $X make
+printf 'all: a\nall: b\n\t@echo $^\na b:\n\t@:\n' > Makefile; $X make
+printf 'f: \n\t@echo [$?] [$^]\n' > Makefile; $X make
+printf 'f: a b a\n\t@echo [$^] [$+] [$<] [$?]\na b:\n\t@touch $@\n' > Makefile; $X make
+printf 'dir/f.o: dir/f.c\n\t@echo $(@D) $(@F) $(<D) $(<F) $*\n' > Makefile; mkdir dir; touch dir/f.c; $X make
+# variables
+printf 'A = 1\nB = $(A)\nA = 2\nall:\n\t@echo $(B)\n' > Makefile; $X make
+printf 'A = 1\nB := $(A)\nA = 2\nall:\n\t@echo $(B)\n' > Makefile; $X make
+printf 'A = 1\nB ::= $(A)\nA = 2\nall:\n\t@echo $(B)\n' > Makefile; $X make
+printf 'A ?= 1\nA ?= 2\nall:\n\t@echo $(A)\n' > Makefile; $X make
+printf 'A = 1\nA += 2\nB := x\nB += $(A)\nall:\n\t@echo [$(A)] [$(B)]\n' > Makefile; $X make
+printf 'A != echo shell; echo two\nall:\n\t@echo [$(A)]\n' > Makefile; $X make
+printf 'A = 1\nall:\n\t@echo $(A)\n' > Makefile; $X make A=cmd
+printf 'A = 1\nall:\n\t@echo $(A)\n' > Makefile; $X make A=cmd A=again
+printf 'override A = 1\nall:\n\t@echo $(A)\n' > Makefile; $X make A=cmd
+printf 'A ?= file\nall:\n\t@echo $(A)\n' > Makefile; A=env $X make
+printf 'A = file\nall:\n\t@echo $(A)\n' > Makefile; A=env $X make
+printf 'A = file\nall:\n\t@echo $(A)\n' > Makefile; A=env $X make -e
+printf 'all:\n\t@echo $$A\n' > Makefile; A=env $X make
+printf 'export B = exported\nC = not\nall:\n\t@echo [$$B] [$$C]\n' > Makefile; $X make
+printf 'B = 1\nexport B\nunexport PATH2\nall:\n\t@echo [$$B]\n' > Makefile; $X make
+printf 'all:\n\t@echo [$$CMD]\n' > Makefile; $X make CMD=line
+printf 'X = $(Y)\nY = $(X)\nall:\n\t@echo $(X)\n' > Makefile; $X make
+printf 'a = b\nb = c\nall:\n\t@echo $($(a)) $(${a})\n' > Makefile; $X make
+printf 'x = a b c\nall:\n\t@echo $(x:a=z) $(x:%%=%%.o) ${x:b=}\n' > Makefile; $X make
+printf 'S = a.c b.c\nall:\n\t@echo $(S:.c=.o) $(S:%%.c=obj/%%.o)\n' > Makefile; $X make
+printf 'all:\n\t@echo [$(undefined)] [$(origin undefined)] [$(origin PATH)] [$(origin CC)] [$(origin MAKE)]\n' > Makefile; $X make
+printf 'A = 1\nB := 2\nall:\n\t@echo $(origin A) $(flavor A) $(flavor B) $(flavor C) $(origin C)\n' > Makefile; $X make C=x
+printf 'define V\none\ntwo $(Z)\nendef\nZ = z\nall:\n\t@echo "$(V)"\n' > Makefile; $X make
+printf 'define V\n@echo one\n@echo two $(Z)\nendef\nZ = z\nall:\n\t$(V)\n' > Makefile; $X make
+printf 'define V :=\nsimple $(Z)\nendef\nZ = z\nall:\n\t@echo "$(V)"\n' > Makefile; $X make
+printf 'define RULE\n$(1):\n\t@echo rule $(1)\nendef\n$(eval $(call RULE,foo))\n$(eval $(call RULE,bar))\nall: foo bar\n' > Makefile; $X make all
+printf 'y = $$(HOME)\nall:\n\t@echo '"'"'$(value y)'"'"'\n' > Makefile; $X make
+printf 'all: A = specific\nA = global\nall:\n\t@echo $(A)\nother:\n\t@echo $(A)\n' > Makefile; $X make all other
+printf 'CFLAGS = -O2\ndebug: CFLAGS += -g\ndebug:\n\t@echo $(CFLAGS)\n' > Makefile; $X make debug
+printf 'undefine A\nA = 1\nundefine A\nall:\n\t@echo [$(A)] $(origin A)\n' > Makefile; $X make
+printf 'A := $(shell echo one; echo two)\nall:\n\t@echo [$(A)] $(.SHELLSTATUS)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(MAKECMDGOALS)\nx:\n\t@:\n' > Makefile; $X make all x
+printf 'all:\n\t@test "$(CURDIR)" = "$$PWD" && echo same\n' > Makefile; $X make
+printf 'all:\n\t@echo $(CC) $(AR) $(ARFLAGS) $(RM)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(MAKEFILE_LIST)\n' > Makefile; $X make
+printf 'X = 1 \\\n  2 \\\n  3\nall:\n\t@echo [$(X)]\n' > Makefile; $X make
+printf 'X = a # comment\nY = a \\# not\nall:\n\t@echo [$(X)] [$(Y)]\n' > Makefile; $X make
+printf 'X = \nall:\n\t@echo [$(X)]$(X)[$(strip  a   b  )]\n' > Makefile; $X make
+# functions
+printf 'all:\n\t@echo $(subst ee,EE,feet on the street)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(patsubst %%.c,%%.o,a.c b.c c.h) $(patsubst a%%,b%%,aaa) $(patsubst x,y,x xx)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(findstring a,a b c) [$(findstring z,a b c)]\n' > Makefile; $X make
+printf 'all:\n\t@echo $(filter %%.c %%.s,foo.c bar.c baz.s ugh.h) $(filter-out %%.h,a.c b.h c.s)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(sort foo bar lose foo bar)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(word 2,a b c) [$(word 5,a b)] $(wordlist 2,3,a b c d) $(words a b c) $(firstword a b) $(lastword a b c)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(dir src/foo.c hacks) $(notdir src/foo.c hacks) $(suffix src/foo.c src-1.0/bar hacks.x) $(basename src/foo.c src-1.0/bar hacks)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(addsuffix .c,foo bar) $(addprefix src/,foo bar) $(join a b c,.c .o)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(wildcard *.c) [$(wildcard nope*)] $(wildcard x.c)\n' > Makefile; touch b.c a.c x.c; $X make
+printf 'all:\n\t@echo $(abspath ./a/../b/./c) $(realpath .) | sed "s|DIR|D|g"\n' > Makefile; $X make
+printf 'all:\n\t@echo $(if x,yes,no) $(if ,yes,no) [$(if ,yes)] $(or ,,b,c) [$(and a,b,)] $(and a,b)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(foreach d,a b c,$(d).x) [$(foreach d,,x)]\n' > Makefile; $X make
+printf 'rev = $(2) $(1)\nall:\n\t@echo $(call rev,a,b) $(call rev,x)\n' > Makefile; $X make
+printf 'map = $(foreach a,$(2),$(call $(1),$(a)))\nup = $(1)$(1)\nall:\n\t@echo $(call map,up,a b c)\n' > Makefile; $X make
+printf '$(error fatal problem here)\nall:\n\t@echo never\n' > Makefile; $X make
+printf '$(warning careful)\nall:\n\t@echo after\n' > Makefile; $X make
+printf '$(info informative)\nall:\n\t@echo after\n' > Makefile; $X make
+printf 'all:\n\t@echo $(shell printf "a\\nb\\n")|\n' > Makefile; $X make
+printf 'X = $(eval Y = from eval)\n$(X)\nall:\n\t@echo $(Y)\n' > Makefile; $X make
+printf 'all:\n\t@echo $(file >out.txt,written)$(file <out.txt)\n' > Makefile; $X make; cat out.txt
+printf 'comma := ,\nempty :=\nspace := $(empty) $(empty)\nall:\n\t@echo $(subst $(space),$(comma),a b c)\n' > Makefile; $X make
+# conditionals
+printf 'A = 1\nifeq ($(A),1)\nR = yes\nelse\nR = no\nendif\nall:\n\t@echo $(R)\n' > Makefile; $X make
+printf 'ifneq "$(A)" "1"\nR = ne\nendif\nall:\n\t@echo $(R)\n' > Makefile; $X make
+printf "ifeq '\$(A)' ''\nR = empty\nendif\nall:\n\t@echo \$(R)\n" > Makefile; $X make
+printf 'ifdef A\nR = def\nelse ifdef B\nR = b\nelse\nR = none\nendif\nall:\n\t@echo $(R)\n' > Makefile; $X make; $X make B=1; $X make A=1
+printf 'ifndef A\nR = undef\nendif\nall:\n\t@echo $(R)\n' > Makefile; $X make
+printf 'A =\nifdef A\nR = def\nelse\nR = empty means undefined\nendif\nall:\n\t@echo $(R)\n' > Makefile; $X make
+printf 'ifeq (a,a)\nifeq (b,c)\nR = inner\nelse\nR = nested else\nendif\nendif\nall:\n\t@echo $(R)\n' > Makefile; $X make
+printf 'ifeq (a,b)\ndefine X\nendif\nendef\nendif\nall:\n\t@echo ok\n' > Makefile; $X make
+printf 'ifeq (a,a)\nall:\n\t@echo in\nendif\n' > Makefile; $X make
+printf 'ifeq (a,a)\n' > Makefile; $X make
+printf 'endif\n' > Makefile; $X make
+printf 'ifeq ($(A), )\nR = blank\nendif\nall:\n\t@echo $(R)\n' > Makefile; $X make
+# include
+printf 'include inc.mk\nall:\n\t@echo $(FROM)\n' > Makefile; printf 'FROM = included\n' > inc.mk; $X make
+printf 'include nope.mk\nall:\n\t@echo x\n' > Makefile; $X make
+printf -- '-include nope.mk\nall:\n\t@echo x\n' > Makefile; $X make
+printf 'sinclude nope.mk\nall:\n\t@echo x\n' > Makefile; $X make
+printf 'include gen.mk\nall:\n\t@echo $(G)\ngen.mk:\n\t@echo making gen.mk\n\t@echo G = generated > gen.mk\n' > Makefile; $X make
+printf -- '-include $(wildcard *.d)\nall:\n\t@echo $(D)\n' > Makefile; printf 'D = dep\n' > x.d; $X make
+# pattern, suffix and built-in rules
+printf '%%.o: %%.c\n\t@echo compile $< to $@ stem $*\nall: a.o b.o\n' > Makefile; touch a.c b.c; $X make all
+printf 'all: x.out\n%%.out: %%.in\n\t@cp $< $@\n\t@echo made $@\n' > Makefile; echo hi > x.in; $X make; $X make; cat x.out
+printf '.SUFFIXES: .in .out\n.in.out:\n\t@echo suffix $< $@\nall: x.out\n' > Makefile; touch x.in; $X make
+printf '.c.o:\n\t@echo suffix rule $<\nall: a.o\n' > Makefile; touch a.c; $X make
+printf 'all: prog\n' > Makefile; printf 'int main(void){return 0;}\n' > prog.c; $X make; ./prog && echo ran
+printf 'prog: prog.o\n' > Makefile; printf 'int main(void){return 0;}\n' > prog.c; $X make
+printf 'all: a.o\n' > Makefile; printf 'int x;\n' > a.c; $X make -n
+printf 'all: a.o\n' > Makefile; printf 'int x;\n' > a.c; $X make -r
+printf 'CFLAGS = -O1\nall: a.o\n' > Makefile; printf 'int x;\n' > a.c; $X make CPPFLAGS=-DX
+printf 'OBJ = a.o b.o\n$(OBJ): %%.o: %%.c\n\t@echo static $@ from $< stem $*\nall: $(OBJ)\n' > Makefile; touch a.c b.c; $X make all
+printf '%%.x: %%.y\n\t@echo y to x $@\n%%.y: %%.z\n\t@echo z to y $@\n\t@touch $@\nall: f.x\n' > Makefile; touch f.z; $X make all
+printf 'all: a.o\n%%.o: %%.c\n\t@echo user rule\n' > Makefile; touch a.c; $X make
+printf 'all: a.o\n%%.o: %%.c\n' > Makefile; touch a.c; $X make
+printf 'all: dir/a.o\n%%.o: %%.c\n\t@echo $< $@ $*\n' > Makefile; mkdir dir; touch dir/a.c; $X make
+printf 'all: lib.a\nlib.a: a.o\n\t@echo archive $@ from $^\n%%.o: %%.c\n\t@echo obj $@\n' > Makefile; touch a.c; $X make
+printf 'all: x\nx: %%.o\n' > Makefile; $X make
+printf '.DEFAULT:\n\t@echo default for $@\nall: missing\n' > Makefile; $X make
+# directories, recursion, flags
+mkdir sub; printf 'all:\n\t@echo in sub $(V)\n' > sub/Makefile; $X make -C sub
+mkdir sub; printf 'all:\n\t@echo in sub $(V)\n' > sub/Makefile; $X make -C sub V=1 --no-print-directory
+mkdir sub; printf 'all:\n\t@echo sub level $(MAKELEVEL) $(V)\n' > sub/Makefile; printf 'all:\n\t@$(MAKE) -C sub\n' > Makefile; $X make V=passed
+mkdir sub; printf 'all:\n\t@echo sub $(MAKEFLAGS) | tr -d " "\n' > sub/Makefile; printf 'all:\n\t@$(MAKE) -s -C sub\n' > Makefile; $X make -k
+mkdir sub; printf 'all:\n\techo sub\n' > sub/Makefile; printf 'all:\n\t$(MAKE) -C sub\n' > Makefile; $X make -n
+printf 'all:\n\t@echo $(MAKE)\n' > Makefile; $X make
+printf 'x:\n\t@echo from other\n' > other.mk; $X make -f other.mk
+printf 'x:\n\t@echo a\n' > a.mk; printf 'y:\n\t@echo b\n' > b.mk; $X make -f a.mk -f b.mk y
+$X make -f nope.mk
+printf 'all:\n\t@echo from stdin\n' | $X make -f -
+printf 'GNUmakefile:\nall:\n\t@echo gnu\n' > GNUmakefile; printf 'all:\n\t@echo plain\n' > Makefile; $X make
+printf 'all:\n\t@echo lower\n' > makefile; printf 'all:\n\t@echo upper\n' > Makefile; $X make
+printf 'all: a b c d\na b c d:\n\t@sleep 0.2; echo $@\n' > Makefile; $X make -j4 | sort
+printf 'all: a b\na:\n\t@sleep 0.3; echo a\nb:\n\t@false\n' > Makefile; $X make -j2
+printf 'all: x\nx: y\n\t@echo x\ny:\n\t@echo y\n' > Makefile; $X make -j8
+printf 'f: g\n\t@echo build\n\t@touch f\n' > Makefile; touch g; $X make -q; echo q=$?; $X make; $X make -q; echo q=$?
+printf 'f:\n\techo build\n' > Makefile; $X make -t; ls f
+printf '.DELETE_ON_ERROR:\nf:\n\t@echo partial > f\n\t@false\n' > Makefile; $X make; ls f 2>/dev/null || echo gone
+printf 'f:\n\t@echo partial > f\n\t@false\n' > Makefile; $X make; ls f
+printf 'all:\n\t@echo $$0 | grep -c sh\n' > Makefile; $X make
+printf 'SHELL = /bin/sh\nall:\n\t@echo shell ok\n' > Makefile; $X make
+printf 'all:\n\t@echo "  indented"\n\tcd /usr && pwd\n' > Makefile; $X make
+printf 'x = 1\n  all:\n\t@echo leading space rule $(x)\n' > Makefile; $X make
+printf 'all:\n    echo spaces not tab\n' > Makefile; $X make
+printf '\techo before any rule\nall:\n' > Makefile; $X make
+printf 'junk line\n' > Makefile; $X make
+printf 'all: ; @echo $(GOAL)\n' > Makefile; $X make GOAL='two words'
+printf 'export\nA = 1\nall:\n\t@echo [$$A]\n' > Makefile; $X make
+printf 'all: \n\t@echo "%%s" $(subst %%,pct,100%%)\n' > Makefile; $X make
+printf 'all:\n\t@printf "%%s\\n" "$$(echo dollar sub)" $$HOME | head -1\n' > Makefile; $X make
+# .POSIX
+printf '.POSIX:\nall:\n\t@echo $(CC) [$(CFLAGS)] $(.SHELLFLAGS)\n' > Makefile; $X make
+printf '.POSIX:\nX = a \\\n  b\nall:\n\t@echo "[$(X)]"\n' > Makefile; $X make
+printf '.POSIX:\nall:\n\t@false; echo not reached\n' > Makefile; $X make
+printf 'all:\n\t@false; echo reached without .POSIX\n' > Makefile; $X make
