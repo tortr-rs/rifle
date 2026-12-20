@@ -287,6 +287,7 @@ __asm__(".text\n.global sys6\nsys6:\n"
 #define SYS_thr_new 455
 #define SYS_extattr_get_fd 372
 #define SYS_posix_fallocate 530
+#define SYS_getfsstat 557
 #define SYS_clock_settime 233
 #define SYS_settimeofday 122
 #define SYS_chamesle_faraday 700
@@ -758,6 +759,8 @@ int mount(const char *src, const char *dst, const char *type, unsigned long flag
     if (flags & 2) fl |= 0x8;               /* MS_NOSUID: MNT_NOSUID */
     if (flags & 8) fl |= 0x4;               /* MS_NOEXEC: MNT_NOEXEC */
     if (flags & 32) fl |= 0x10000;          /* MS_REMOUNT: MNT_UPDATE */
+    char sfs[2344];      /* struct statfs: f_fstypename is at 280 */
+    if ((!type || !*type) && (flags & 32) && sys2(SYS_statfs, dst, sfs) == 0) type = sfs + 280;
     iov[n++].base = "fstype"; iov[n++].base = type;
     iov[n++].base = "fspath"; iov[n++].base = dst;
     if (src && *src) { iov[n++].base = "from"; iov[n++].base = src; }
