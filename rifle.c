@@ -2,7 +2,7 @@
  * whichever name it was called by. build.sh makes them in bin/, "rifle --install DIR" anywhere else. */
 #include "c.h"
 
-#define VERSION "0.6"
+#define VERSION "0.6.1"
 
 /* the shell runs echo, printf and test in its own process: exit() in them comes back to it instead */
 static jmp_buf *inproc_jmp;
@@ -18796,7 +18796,8 @@ static void expand_raw(struct xs *x, const char *p, size_t n, int fl)
             continue;
         }
         if (c == ':' && (fl & XASG) && !(fl & XQ) && i + 1 < n && p[i + 1] == '~') { xs_addc(x, ':', 0); i = tilde(x, p, n, i + 1, fl); continue; }
-        xs_addc(x, c, (fl & (XQ | XHERE)) ? FQ : 0);
+        /* unquoted text in the word of ${v:+word} is split like the rest of the expansion: ${v:+-a "$v"} is two fields */
+        xs_addc(x, c, (fl & (XQ | XHERE)) ? FQ : (fl & XBRW) ? FX : 0);
         i++;
     }
 }

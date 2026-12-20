@@ -1842,6 +1842,7 @@ $X sh -c 'x=hello; echo ${#x} ${#nothing} ${#}'
 $X sh -c 'echo ${u:-default} ${u-dash} ${e:-colon}; e=; echo "[${e-dash}]" "[${e:-colon}]"'
 $X sh -c 'echo ${u:=assigned}; echo $u; e=; echo ${e=x}; echo "[$e]"; echo ${e:=y}; echo $e'
 $X sh -c 'x=set; echo ${x:+alt} ${u:+alt} "[${u+alt}]"; e=; echo "[${e:+alt}]" "[${e+alt}]"'
+$X sh -c 'v=root; set -- ${v:+--user "$v"}; echo $# "$1"; set -- ${u:-a b} ${v:+"c d" e}; echo $#; IFS=:; set -- ${v:+x:y}; echo $#'
 $X sh -c 'echo ${u?gone}'; echo status
 $X sh -c 'echo ${u:?}'
 $X sh -c 'x=a.b.c; echo "${x%.*}" "${x#"a."}" ${x%"${x#*.}"}'
