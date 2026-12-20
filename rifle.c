@@ -750,7 +750,11 @@ static int t_uname(int argc, char **argv)
     if (uname(&u) < 0) { perr("cannot get system name"); return 1; }
 #define PUT(flag, str) if (flag) { if (!first) putchar(' '); fputs(str, stdout); first = 0; }
     PUT(s, u.sysname) PUT(n, u.nodename) PUT(r, u.release) PUT(v, u.version) PUT(m, u.machine)
+#ifdef __FreeBSD__
+    PUT(p, "unknown") PUT(hw, "unknown") PUT(o, "Chamesle")
+#else
     PUT(p, "unknown") PUT(hw, "unknown") PUT(o, "Linux")
+#endif
     putchar('\n');
     return finish_stdout();
 }
@@ -6010,6 +6014,8 @@ static int ls_dir(const char *path, int header, int *first)
     return bad;
 }
 
+static int t_tree(int argc, char **argv);
+
 static int t_ls(int argc, char **argv)
 {
     static const struct opt lo[] = { { "all", 0, 'a' }, { "almost-all", 0, 'A' }, { "classify", 2, 'F' }, { "directory", 0, 'd' }, { "inode", 0, 'i' },
@@ -6020,6 +6026,11 @@ static int t_ls(int argc, char **argv)
         { "indicator-style", 1, 'i' + 256 }, { "time-style", 1, 'y' + 256 }, { "kibibytes", 0, 'k' }, { "file-type", 0, 'F' + 512 }, { NULL, 0, 0 } };
     int c, i, first = 1, bad = 0, nfiles = 0, ndirs = 0, tty = isatty(1);
     struct ent *files = NULL, *dirs = NULL;
+    for (i = 1; i < argc && strcmp(argv[i], "--"); i++)
+        if (!strcmp(argv[i], "--tree")) {      /* ls --tree is tree */
+            memmove(argv + i, argv + i + 1, (argc - i) * sizeof *argv);
+            return t_tree(argc - 1, argv);
+        }
     memset(&L, 0, sizeof L);
     L.width = 80;
     {
@@ -21534,6 +21545,162 @@ static int t_sh(int argc, char **argv)
 }
 
 
+/* ---- Noel's own system calls: faraday, foobar, why ---- */
+#define FOOBAR_PASS "/etc/chamesle/foobar"
+
+#ifdef __FreeBSD__
+static long noel_setint(const char *name, int v)
+{
+    return sys6(SYS___sysctlbyname, (long)name, strlen(name), 0, 0, (long)&v, sizeof v);
+}
+#endif
+
+static int t_faraday(int argc, char **argv)
+{
+#ifdef __FreeBSD__
+    static const char *const modes[] = { "off", "on", "status" };
+    long r;
+    int m;
+
+    if (argc != 2) die(2, "usage: faraday on|off|status");
+    for (m = 0; m < 3 && strcmp(argv[1], modes[m]); m++)
+        ;
+    if (m == 3) die(2, "'%s': not on, off or status", argv[1]);
+    if ((r = sys1(SYS_chamesle_faraday, m)) < 0) { errno = -r; perr("%s", argv[1]); return 1; }
+    printf("faraday %s\n", r ? "on" : "off");
+    return 0;
+#else
+    (void)argc; (void)argv;
+    die(1, "needs the Noel kernel");
+#endif
+}
+
+static int t_why(int argc, char **argv)
+{
+#ifdef __FreeBSD__
+    char buf[1024];
+    long n;
+    int i, fd, bad = 0;
+
+    if (argc < 2) die(2, "usage: why FILE...");
+    for (i = 1; i < argc; i++) {
+        if ((fd = open(argv[i], O_RDONLY | O_NONBLOCK)) < 0) { perr("%s", argv[i]); bad = 1; continue; }
+        n = sys3(SYS_chamesle_origin, fd, buf, sizeof buf);
+        close(fd);
+        if (n < 0) { errno = -n; perr("%s", argv[i]); bad = 1; continue; }
+        if (argc > 2) printf("%s:\n", argv[i]);
+        fputs(buf, stdout);
+        if (!strstr(buf, "lineage=")) puts("lineage=unknown (made before Noel recorded it)");
+    }
+    return bad;
+#else
+    (void)argc; (void)argv;
+    die(1, "needs the Noel kernel");
+#endif
+}
+
+/* One line from stdin, without the echo if it is a terminal. */
+static void foobar_read(const char *prompt, char *buf, size_t n, int hide)
+{
+    struct termios t, old;
+    size_t len = 0;
+    char c;
+    int tty = hide && tcgetattr(0, &old) == 0;
+
+    fputs(prompt, stderr);
+    if (tty) { t = old; t.c_lflag &= ~ECHO; tcsetattr(0, TCSANOW, &t); }
+    while (read(0, &c, 1) == 1 && c != '\n')
+        if (len + 1 < n) buf[len++] = c;
+    buf[len] = 0;
+    if (tty) { tcsetattr(0, TCSANOW, &old); fputc('\n', stderr); }
+}
+
+static void foobar_hash(const char *salt, const char *pass, char *hex)
+{
+    unsigned char d[32];
+    struct hash h;
+    int i;
+
+    hash_init(&h, A_SHA256);
+    hash_add(&h, salt, strlen(salt));
+    hash_add(&h, pass, strlen(pass));
+    hash_end(&h, d);
+    for (i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", d[i]);
+}
+
+static int foobar_set(void)
+{
+    unsigned char r[16];
+    char salt[33], hex[65], a[256], b[256], line[128];
+    int i, fd;
+
+    foobar_read("new foobar password: ", a, sizeof a, 1);
+    foobar_read("again: ", b, sizeof b, 1);
+    if (!*a || strcmp(a, b)) die(1, "the passwords are empty or not the same");
+    if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) die(1, "no random numbers");
+    for (i = 0; i < 16; i++) sprintf(salt + 2 * i, "%02x", r[i]);
+    foobar_hash(salt, a, hex);
+    memset(a, 0, sizeof a);
+    memset(b, 0, sizeof b);
+    mkdir("/etc/chamesle", 0755);
+    if ((fd = open(FOOBAR_PASS, O_WRONLY | O_CREAT | O_TRUNC, 0600)) < 0) { perr("%s", FOOBAR_PASS); return 1; }
+    snprintf(line, sizeof line, "%s %s\n", salt, hex);
+    if (write(fd, line, strlen(line)) != (ssize_t)strlen(line)) { perr("%s", FOOBAR_PASS); close(fd); return 1; }
+    close(fd);
+    return 0;
+}
+
+/*
+ * Emergency wipe: three questions, the password, then the kernel arms and
+ * wipes. --dry-run sets kern.chamesle.foobar_dryrun first: nothing is touched.
+ */
+static int t_foobar(int argc, char **argv)
+{
+    static const char *const ask[] = {
+        "foobar wipes every disk and powers off at once. go on? [y/N] ",
+        "nothing on any disk survives, not even the system. sure? [y/N] ",
+        "last chance. wipe everything now? [y/N] ",
+    };
+    char line[256], salt[64], want[65], hex[65], ans[16];
+    int i, dry = 0;
+
+    if (argc == 2 && !strcmp(argv[1], "--set")) return foobar_set();
+    if (argc == 2 && !strcmp(argv[1], "--dry-run")) dry = 1;
+    else if (argc != 1) die(2, "usage: foobar [--dry-run | --set]");
+#ifndef __FreeBSD__
+    (void)ask; (void)line; (void)salt; (void)want; (void)hex; (void)ans; (void)i; (void)dry;
+    die(1, "needs the Noel kernel");
+#else
+    long n;
+    unsigned diff = 0;
+    int fd;
+
+    if (geteuid() != 0) die(1, "only root can do that");
+    if ((fd = open(FOOBAR_PASS, O_RDONLY)) < 0) die(1, "no password: run foobar --set first");
+    n = read(fd, line, sizeof line - 1);
+    close(fd);
+    if (n <= 0 || (line[n] = 0, sscanf(line, "%63s %64s", salt, want)) != 2 || strlen(want) != 64)
+        die(1, "%s is not 'salt hash'", FOOBAR_PASS);
+
+    for (i = 0; i < 3; i++) {
+        foobar_read(ask[i], ans, sizeof ans, 0);
+        if (strcmp(ans, "y") && strcmp(ans, "Y")) { fputs("foobar: not done\n", stderr); return 1; }
+    }
+    foobar_read("password: ", line, sizeof line, 1);
+    foobar_hash(salt, line, hex);
+    memset(line, 0, sizeof line);
+    for (i = 0; i < 64; i++) diff |= (unsigned char)(hex[i] ^ want[i]);
+    if (diff) { fputs("foobar: wrong password, not done\n", stderr); return 1; }
+
+    if (dry && noel_setint("kern.chamesle.foobar_dryrun", 1) < 0) die(1, "cannot set foobar_dryrun");
+    if (noel_setint("kern.chamesle.foobar_armed", 1) < 0) die(1, "cannot arm the kernel");
+    n = sys1(SYS_chamesle_foobar, 0x666f6f62);     /* "foob"; a real run never returns */
+    if (n < 0) { errno = -n; perr("chamesle_foobar"); return 1; }
+    puts("foobar: dry run, nothing wiped (the kernel log lists the disks)");
+    return 0;
+#endif
+}
+
 static const struct applet applets[] = {
     { "[", t_test, "EXPRESSION ]", "Check file types and compare values." },
     { "arch", t_uname, "[OPTION]...", "Print the machine hardware name." },
@@ -21584,10 +21751,12 @@ static const struct applet applets[] = {
     { "expr", t_expr, "EXPRESSION", "Print the value of EXPRESSION to standard output." },
     { "factor", t_factor, "[NUMBER]...", "Print the prime factors of each NUMBER." },
     { "false", t_true, "", "Do nothing, unsuccessfully." },
+    { "faraday", t_faraday, "on|off|status", "Turn every network interface off and refuse new USB devices (Noel)." },
     { "fgrep", t_grep, "[OPTION]... PATTERNS [FILE]...", "Search for PATTERNS in each FILE." },
     { "find", t_find, "[-H] [-L] [-P] [PATH...] [EXPRESSION]", "Search for files in a directory hierarchy." },
     { "flock", t_flock, "[-sxun] FILE|FD [COMMAND...]", "Hold a lock on FILE while COMMAND runs." },
     { "fold", t_fold, "[OPTION]... [FILE]...", "Wrap each input line to fit in a given width." },
+    { "foobar", t_foobar, "[--dry-run | --set]", "Wipe every disk and power off, after three questions and a password (Noel)." },
     { "free", t_free, "[-hkmgt]", "Show how much memory and swap is used and free." },
     { "grep", t_grep, "[OPTION]... PATTERNS [FILE]...", "Search for PATTERNS in each FILE." },
     { "groups", t_id, "[OPTION]... [USERNAME]...", "Print the groups a user is in." },
@@ -21687,6 +21856,7 @@ static const struct applet applets[] = {
     { "which", t_which, "[-a] NAME...", "Show the full path of a command, the way the shell would find it." },
     { "who", t_who, "[OPTION]... [FILE] [am i]", "Print information about users who are currently logged in." },
     { "whoami", t_whoami, "", "Print the user name for the current effective user ID." },
+    { "why", t_why, "FILE...", "Tell what FILE is and which processes made it (Noel)." },
     { "xargs", t_xargs, "[OPTION]... COMMAND [INITIAL-ARGS]...", "Build and execute command lines from standard input." },
     { "xxd", t_xxd, "[-p] [-c COLS] [-s SEEK] [-l LEN] [FILE]", "Make a hex dump, or plain hex with -p." },
     { "yes", t_yes, "[STRING]...", "Repeatedly output a line with all specified STRING(s), or 'y'." },
