@@ -44,6 +44,17 @@ static void perr(const char *fmt, ...)
     va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
     fprintf(stderr, ": %s\n", strerror(e));
 }
+static ssize_t selfexe(char *buf, size_t n)
+{
+#ifdef __FreeBSD__
+    int mib[4] = { 1, 14, 12, -1 };  /* kern.proc.pathname.-1 */
+    size_t len = n;
+    if (sys6(SYS___sysctl, (long)mib, 4, (long)buf, (long)&len, 0, 0) < 0 || len < 2) return -1;
+    return len - 1;
+#else
+    return readlink("/proc/self/exe", buf, n - 1);
+#endif
+}
 static __attribute__((noreturn)) void die(int code, const char *fmt, ...)
 {
     va_list ap;
@@ -751,7 +762,7 @@ static int t_uname(int argc, char **argv)
 #define PUT(flag, str) if (flag) { if (!first) putchar(' '); fputs(str, stdout); first = 0; }
     PUT(s, u.sysname) PUT(n, u.nodename) PUT(r, u.release) PUT(v, u.version) PUT(m, u.machine)
 #ifdef __FreeBSD__
-    PUT(p, "unknown") PUT(hw, "unknown") PUT(o, "Chamesle")
+    PUT(p, "unknown") PUT(hw, "unknown") PUT(o, "Noel")
 #else
     PUT(p, "unknown") PUT(hw, "unknown") PUT(o, "Linux")
 #endif
@@ -774,6 +785,998 @@ static int t_hostname(int argc, char **argv)
     puts(u.nodename);
     return finish_stdout();
 }
+
+/* ---- net ---- */
+#ifdef __FreeBSD__
+#define N_IOC(d, g, n, t) ((unsigned long)(d) | ((unsigned long)(sizeof(t) & 0x1fff) << 16) | ((unsigned long)(g) << 8) | (n))
+#define N_IOW(g, n, t) N_IOC(0x80000000u, g, n, t)
+#define N_IOWR(g, n, t) N_IOC(0xc0000000u, g, n, t)
+
+struct n_ifreq { char name[16]; union { struct sockaddr sa; struct sockaddr_in in; short flags[2]; int i; void *data; } u; };
+struct n_ifconf { int len; char *buf; };
+struct n_aliasreq { char name[16]; struct sockaddr_in addr, broad, mask; int vhid; };
+struct n_sdl { unsigned char len, family; unsigned short index; unsigned char type, nlen, alen, slen; char data[46]; };
+struct n_rtmsg {
+    unsigned short msglen; unsigned char version, type; unsigned short index, spare;
+    int flags, addrs, pid, seq, err, fmask; unsigned long inits, rmx[14];
+};
+
+#define N_SIOCSIFFLAGS N_IOW('i', 16, struct n_ifreq)
+#define N_SIOCGIFFLAGS N_IOWR('i', 17, struct n_ifreq)
+#define N_SIOCDIFADDR N_IOW('i', 25, struct n_ifreq)
+#define N_SIOCGIFCONF N_IOWR('i', 36, struct n_ifconf)
+#define N_SIOCGIFNETMASK N_IOWR('i', 37, struct n_ifreq)
+#define N_SIOCAIFADDR N_IOW('i', 43, struct n_aliasreq)
+#define N_IFF_UP 0x1
+#define N_IFF_RUNNING 0x40
+#define N_AF_LINK 18
+#define N_PF_ROUTE 17
+
+static int n_sock(void)
+{
+    static int fd = -1;
+    if (fd < 0 && (fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) perr("socket");
+    return fd;
+}
+
+static void n_name(char *dst, const char *ifname)
+{
+    memset(dst, 0, 16);
+    strncpy(dst, ifname, 15);
+}
+
+static int n_flags(const char *ifname, int *fl)
+{
+    struct n_ifreq r;
+    memset(&r, 0, sizeof r);
+    n_name(r.name, ifname);
+    if (ioctl(n_sock(), N_SIOCGIFFLAGS, &r) < 0) return -1;
+    *fl = (r.u.flags[0] & 0xffff) | (r.u.flags[1] << 16);
+    return 0;
+}
+
+static int n_setflag(const char *ifname, int bit, int on)
+{
+    struct n_ifreq r;
+    int fl;
+    if (n_flags(ifname, &fl) < 0) { perr("%s", ifname); return 1; }
+    fl = on ? fl | bit : fl & ~bit;
+    memset(&r, 0, sizeof r);
+    n_name(r.name, ifname);
+    r.u.flags[0] = fl & 0xffff; r.u.flags[1] = fl >> 16;
+    if (ioctl(n_sock(), N_SIOCSIFFLAGS, &r) < 0) { perr("%s", ifname); return 1; }
+    return 0;
+}
+
+static int n_bits(uint32_t mask)
+{
+    int n = 0;
+    for (; mask; mask <<= 1) n++;
+    return n;
+}
+
+/* a.b.c.d[/n] */
+static int n_prefix(const char *s, struct in_addr *a, struct in_addr *m)
+{
+    char buf[32];
+    const char *sl = strchr(s, '/');
+    long n = 32;
+    size_t l = sl ? (size_t)(sl - s) : strlen(s);
+    if (l >= sizeof buf) return -1;
+    memcpy(buf, s, l); buf[l] = 0;
+    if (!inet_aton(buf, a)) return -1;
+    if (sl) { char *e; n = strtol(sl + 1, &e, 10); if (*e || n < 0 || n > 32) return -1; }
+    m->s_addr = htonl(n ? 0xffffffffu << (32 - n) : 0);
+    return 0;
+}
+
+static int n_list(const char *only)
+{
+    static char buf[16384];
+    struct n_ifconf c;
+    char last[16] = "", *p, *e;
+    int any = 0;
+    c.len = sizeof buf; c.buf = buf;
+    if (ioctl(n_sock(), N_SIOCGIFCONF, &c) < 0) { perr("interfaces"); return 1; }
+    for (p = buf, e = buf + c.len; p < e; ) {
+        struct n_ifreq *r = (struct n_ifreq *)p;
+        size_t sl = r->u.sa.sa_len > sizeof(struct sockaddr) ? r->u.sa.sa_len : sizeof(struct sockaddr);
+        p += 16 + sl;
+        if (only && strcmp(r->name, only)) continue;
+        if (strcmp(r->name, last)) {
+            int fl = 0;
+            if (any) putchar('\n');
+            memcpy(last, r->name, 16);
+            n_flags(r->name, &fl);
+            printf("%-8s %s%s", r->name, fl & N_IFF_UP ? "up" : "down", fl & N_IFF_RUNNING ? " running" : "");
+            any = 1;
+        }
+        if (r->u.sa.sa_family == AF_INET) {
+            struct n_ifreq m;
+            uint32_t mask = 0;
+            memset(&m, 0, sizeof m);
+            memcpy(m.name, r->name, 16);
+            m.u.in = r->u.in;
+            if (ioctl(n_sock(), N_SIOCGIFNETMASK, &m) == 0) mask = ntohl(m.u.in.sin_addr.s_addr);
+            printf("  inet %s/%d", inet_ntoa(r->u.in.sin_addr), n_bits(mask));
+        } else if (r->u.sa.sa_family == N_AF_LINK) {
+            struct n_sdl *d = (struct n_sdl *)&r->u.sa;
+            unsigned char *a = (unsigned char *)d->data + d->nlen;
+            if (d->alen == 6)
+                printf("  ether %02x:%02x:%02x:%02x:%02x:%02x", a[0], a[1], a[2], a[3], a[4], a[5]);
+        }
+    }
+    if (any) putchar('\n');
+    else if (only) { fprintf(stderr, "%s: %s: no such interface\n", prog, only); return 1; }
+    return finish_stdout();
+}
+
+static int n_addr(const char *ifname, const char *arg, int del)
+{
+    struct in_addr a, m;
+    if (n_prefix(arg, &a, &m) < 0) { fprintf(stderr, "%s: %s: not an address\n", prog, arg); return 1; }
+    if (del) {
+        struct n_ifreq r;
+        memset(&r, 0, sizeof r);
+        n_name(r.name, ifname);
+        r.u.in.sin_len = sizeof r.u.in; r.u.in.sin_family = AF_INET; r.u.in.sin_addr = a;
+        if (ioctl(n_sock(), N_SIOCDIFADDR, &r) < 0) { perr("%s: %s", ifname, arg); return 1; }
+    } else {
+        struct n_aliasreq q;
+        memset(&q, 0, sizeof q);
+        n_name(q.name, ifname);
+        q.addr.sin_len = q.mask.sin_len = q.broad.sin_len = sizeof q.addr;
+        q.addr.sin_family = q.mask.sin_family = q.broad.sin_family = AF_INET;
+        q.addr.sin_addr = a; q.mask.sin_addr = m;
+        q.broad.sin_addr.s_addr = a.s_addr | ~m.s_addr;
+        if (ioctl(n_sock(), N_SIOCAIFADDR, &q) < 0) { perr("%s: %s", ifname, arg); return 1; }
+    }
+    return 0;
+}
+
+/* "-" only deletes */
+static int n_rt(int type, const char *gw)
+{
+    char buf[sizeof(struct n_rtmsg) + 3 * sizeof(struct sockaddr_in)];
+    struct n_rtmsg *h = (struct n_rtmsg *)buf;
+    struct sockaddr_in *s = (struct sockaddr_in *)(h + 1);
+    int fd, n, i;
+    memset(buf, 0, sizeof buf);
+    h->version = 5; h->type = type; h->seq = 1;
+    h->flags = 0x1 | 0x2 | 0x800;
+    h->addrs = 0x1 | 0x2 | 0x4;
+    for (i = 0; i < 3; i++) { s[i].sin_len = sizeof *s; s[i].sin_family = AF_INET; }
+    if (gw && !inet_aton(gw, &s[1].sin_addr)) { fprintf(stderr, "%s: %s: not an address\n", prog, gw); return -1; }
+    h->msglen = n = sizeof buf;
+    if ((fd = socket(N_PF_ROUTE, SOCK_RAW, 0)) < 0) { perr("routing socket"); return -1; }
+    i = write(fd, buf, n);
+    close(fd);
+    return i == n ? 0 : -1;
+}
+
+static int n_route(const char *gw)
+{
+    if (n_rt(2, NULL) < 0 && errno != ESRCH) { perr("delete default route"); return 1; }
+    if (!strcmp(gw, "-")) return 0;
+    if (n_rt(1, gw) < 0) { perr("default route via %s", gw); return 1; }
+    return 0;
+}
+
+/* bpf, for dhcp with no address yet and eapol */
+struct n_bpfinsn { unsigned short code; unsigned char jt, jf; unsigned k; };
+struct n_bpfprog { unsigned len; struct n_bpfinsn *insns; };
+struct n_bpfhdr { struct timeval ts; unsigned caplen, datalen; unsigned short hdrlen; };
+#define N_BIOCGBLEN N_IOC(0x40000000u, 'B', 102, unsigned)
+#define N_BIOCSETF N_IOW('B', 103, struct n_bpfprog)
+#define N_BIOCSETIF N_IOW('B', 108, struct n_ifreq)
+#define N_BIOCIMMEDIATE N_IOW('B', 112, unsigned)
+#define N_BIOCSHDRCMPLT N_IOW('B', 117, unsigned)
+
+static int n_mac(const char *ifname, unsigned char *mac)
+{
+    static char buf[16384];
+    struct n_ifconf c;
+    char *p, *e;
+    c.len = sizeof buf; c.buf = buf;
+    if (ioctl(n_sock(), N_SIOCGIFCONF, &c) < 0) return -1;
+    for (p = buf, e = buf + c.len; p < e; ) {
+        struct n_ifreq *r = (struct n_ifreq *)p;
+        size_t sl = r->u.sa.sa_len > sizeof(struct sockaddr) ? r->u.sa.sa_len : sizeof(struct sockaddr);
+        p += 16 + sl;
+        if (!strcmp(r->name, ifname) && r->u.sa.sa_family == N_AF_LINK) {
+            struct n_sdl *d = (struct n_sdl *)&r->u.sa;
+            if (d->alen != 6) return -1;
+            memcpy(mac, d->data + d->nlen, 6);
+            return 0;
+        }
+    }
+    errno = ENXIO;
+    return -1;
+}
+
+/* one ethertype, udp only to port if set */
+static int n_bpf(const char *ifname, unsigned type, unsigned port, unsigned *blen)
+{
+    struct n_bpfinsn eth[] = {
+        { 0x28, 0, 0, 12 }, { 0x15, 0, 1, type }, { 0x06, 0, 0, 0x40000 }, { 0x06, 0, 0, 0 },
+    };
+    struct n_bpfinsn udp[] = {
+        { 0x28, 0, 0, 12 }, { 0x15, 0, 8, 0x0800 },
+        { 0x30, 0, 0, 23 }, { 0x15, 0, 6, 17 },
+        { 0x28, 0, 0, 20 }, { 0x45, 4, 0, 0x1fff },
+        { 0xb1, 0, 0, 14 }, { 0x48, 0, 0, 16 }, { 0x15, 0, 1, port },
+        { 0x06, 0, 0, 0x40000 }, { 0x06, 0, 0, 0 },
+    };
+    struct n_bpfprog pr;
+    struct n_ifreq r;
+    unsigned one = 1;
+    int fd = open("/dev/bpf", O_RDWR);
+    if (fd < 0) return -1;
+    if (port) { pr.len = sizeof udp / sizeof *udp; pr.insns = udp; }
+    else { pr.len = sizeof eth / sizeof *eth; pr.insns = eth; }
+    memset(&r, 0, sizeof r);
+    n_name(r.name, ifname);
+    if (ioctl(fd, N_BIOCSETIF, &r) < 0 || ioctl(fd, N_BIOCIMMEDIATE, &one) < 0 ||
+        ioctl(fd, N_BIOCSHDRCMPLT, &one) < 0 || ioctl(fd, N_BIOCSETF, &pr) < 0 || ioctl(fd, N_BIOCGBLEN, blen) < 0) {
+        int e = errno; close(fd); errno = e; return -1;
+    }
+    return fd;
+}
+
+/* 0 on timeout */
+static int n_frame(int fd, char *buf, unsigned blen, int *off, int *len, unsigned char **fr, int ms)
+{
+    struct pollfd p;
+    for (;;) {
+        if (*off < *len) {
+            struct n_bpfhdr *h = (struct n_bpfhdr *)(buf + *off);
+            int n = h->caplen;
+            *fr = (unsigned char *)buf + *off + h->hdrlen;
+            *off += (h->hdrlen + h->caplen + sizeof(long) - 1) & ~(sizeof(long) - 1);
+            return n;
+        }
+        p.fd = fd; p.events = POLLIN;
+        if (poll(&p, 1, ms) <= 0) return 0;
+        if ((*len = read(fd, buf, blen)) <= 0) return -1;
+        *off = 0;
+    }
+}
+
+static unsigned short n_cksum(const unsigned char *p, int n)
+{
+    unsigned long s = 0;
+    for (; n > 1; p += 2, n -= 2) s += p[0] << 8 | p[1];
+    if (n) s += p[0] << 8;
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    return ~s & 0xffff;
+}
+
+struct n_lease { struct in_addr addr, mask, router, server, dns[3]; unsigned secs; int ndns; };
+
+static int n_dhcpsend(int fd, const unsigned char *mac, unsigned xid, int type, const struct n_lease *l)
+{
+    unsigned char f[14 + 20 + 8 + 300];
+    unsigned char *ip = f + 14, *udp = ip + 20, *b = udp + 8, *o = b + 240;
+    unsigned short ck;
+    memset(f, 0, sizeof f);
+    memset(f, 0xff, 6); memcpy(f + 6, mac, 6); f[12] = 0x08; f[13] = 0x00;
+    ip[0] = 0x45; ip[2] = (20 + 8 + 300) >> 8; ip[3] = (20 + 8 + 300) & 0xff;
+    ip[8] = 64; ip[9] = 17; memset(ip + 16, 0xff, 4);
+    ck = n_cksum(ip, 20); ip[10] = ck >> 8; ip[11] = ck & 0xff;
+    udp[0] = 0; udp[1] = 68; udp[2] = 0; udp[3] = 67; udp[4] = (8 + 300) >> 8; udp[5] = (8 + 300) & 0xff;
+    b[0] = 1; b[1] = 1; b[2] = 6;
+    b[4] = xid >> 24; b[5] = xid >> 16; b[6] = xid >> 8; b[7] = xid;
+    b[10] = 0x80;
+    memcpy(b + 28, mac, 6);
+    b[236] = 99; b[237] = 130; b[238] = 83; b[239] = 99;
+    *o++ = 53; *o++ = 1; *o++ = type;
+    *o++ = 61; *o++ = 7; *o++ = 1; memcpy(o, mac, 6); o += 6;
+    if (type == 3) {
+        *o++ = 50; *o++ = 4; memcpy(o, &l->addr, 4); o += 4;
+        *o++ = 54; *o++ = 4; memcpy(o, &l->server, 4); o += 4;
+    }
+    *o++ = 55; *o++ = 4; *o++ = 1; *o++ = 3; *o++ = 6; *o++ = 51;
+    *o = 255;
+    return write(fd, f, sizeof f) == (ssize_t)sizeof f ? 0 : -1;
+}
+
+/* -1 unless a reply to xid */
+static int n_dhcpparse(const unsigned char *f, int n, unsigned xid, struct n_lease *l)
+{
+    const unsigned char *ip = f + 14, *b, *o, *e;
+    int hl, type = -1;
+    if (n < 14 + 20 || f[12] != 0x08 || f[13] != 0x00) return -1;
+    hl = (ip[0] & 15) * 4;
+    b = ip + hl + 8;
+    e = f + n;
+    if (b + 240 > e || b[0] != 2) return -1;
+    if (((unsigned)b[4] << 24 | b[5] << 16 | b[6] << 8 | b[7]) != xid) return -1;
+    if (b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99) return -1;
+    memset(l, 0, sizeof *l);
+    memcpy(&l->addr, b + 16, 4);
+    for (o = b + 240; o < e && *o != 255; ) {
+        int t = *o++, len;
+        if (!t) continue;
+        if (o >= e) break;
+        len = *o++;
+        if (o + len > e) break;
+        if (t == 53 && len == 1) type = o[0];
+        else if (t == 1 && len == 4) memcpy(&l->mask, o, 4);
+        else if (t == 3 && len >= 4) memcpy(&l->router, o, 4);
+        else if (t == 54 && len == 4) memcpy(&l->server, o, 4);
+        else if (t == 51 && len == 4) l->secs = (unsigned)o[0] << 24 | o[1] << 16 | o[2] << 8 | o[3];
+        else if (t == 6) for (l->ndns = 0; l->ndns < 3 && l->ndns * 4 + 4 <= len; l->ndns++) memcpy(&l->dns[l->ndns], o + l->ndns * 4, 4);
+        o += len;
+    }
+    return type;
+}
+
+/* 3 tries: 2, 4, 8 s */
+static int n_dhcpask(int fd, unsigned blen, const unsigned char *mac, unsigned xid, int type, int want, struct n_lease *l)
+{
+    static char buf[65536];
+    int try, off = 0, len = 0;
+    if (blen > sizeof buf) blen = sizeof buf;
+    for (try = 0; try < 3; try++) {
+        struct timespec t0, t1;
+        int ms = 2000 << try;
+        if (n_dhcpsend(fd, mac, xid, type, l) < 0) return -1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (;;) {
+            unsigned char *fr;
+            struct n_lease r;
+            int n, left, got;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            left = ms - (int)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+            if (left <= 0) break;
+            if ((n = n_frame(fd, buf, blen, &off, &len, &fr, left)) < 0) return -1;
+            if (!n) break;
+            got = n_dhcpparse(fr, n, xid, &r);
+            if (got == want || got == 6) { if (got == want) *l = r; return got; }
+        }
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+static int n_dhcp(const char *ifname, int dry)
+{
+    unsigned char mac[6];
+    struct n_lease l;
+    unsigned blen, xid;
+    int fd, got, i;
+    char a[16], m[16];
+    FILE *f;
+    if (n_mac(ifname, mac) < 0) { perr("%s", ifname); return 1; }
+    if ((fd = n_bpf(ifname, 0x0800, 68, &blen)) < 0) { perr("bpf on %s", ifname); return 1; }
+    getrandom(&xid, sizeof xid, 0);
+    memset(&l, 0, sizeof l);
+    got = n_dhcpask(fd, blen, mac, xid, 1, 2, &l);
+    if (got == 2 && !dry) got = n_dhcpask(fd, blen, mac, xid, 3, 5, &l);
+    close(fd);
+    if (got < 0) { perr("%s: no dhcp server answered", ifname); return 1; }
+    if (got == 6) { fprintf(stderr, "%s: %s: the dhcp server refused the address\n", prog, ifname); return 1; }
+    strcpy(a, inet_ntoa(l.addr)); strcpy(m, inet_ntoa(l.server));
+    printf("%s %s/%d router %s server %s lease %us", dry ? "offered" : ifname, a, n_bits(ntohl(l.mask.s_addr)),
+        inet_ntoa(l.router), m, l.secs);
+    for (i = 0; i < l.ndns; i++) printf(" dns %s", inet_ntoa(l.dns[i]));
+    putchar('\n');
+    if (dry) return finish_stdout();
+    snprintf(m, sizeof m, "/%d", n_bits(ntohl(l.mask.s_addr)));
+    strcat(a, m);
+    if (n_addr(ifname, a, 0)) return 1;
+    if (l.router.s_addr && n_route(inet_ntoa(l.router))) return 1;
+    if (l.ndns && (f = fopen("/etc/resolv.conf", "w"))) {
+        for (i = 0; i < l.ndns; i++) fprintf(f, "nameserver %s\n", inet_ntoa(l.dns[i]));
+        fclose(f);
+    }
+    return finish_stdout();
+}
+
+/* ---- wpa2 crypto ---- */
+struct n_sha1 { uint32_t h[5]; uint64_t n; unsigned char b[64]; };
+
+static uint32_t n_rol(uint32_t x, int s) { return x << s | x >> (32 - s); }
+
+static void n_sha1blk(struct n_sha1 *c, const unsigned char *p)
+{
+    uint32_t w[80], a = c->h[0], b = c->h[1], d = c->h[2], e = c->h[3], f = c->h[4], t;
+    int i;
+    for (i = 0; i < 16; i++) w[i] = (uint32_t)p[4 * i] << 24 | p[4 * i + 1] << 16 | p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (; i < 80; i++) w[i] = n_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    for (i = 0; i < 80; i++) {
+        if (i < 20) t = ((b & d) | (~b & e)) + 0x5a827999;
+        else if (i < 40) t = (b ^ d ^ e) + 0x6ed9eba1;
+        else if (i < 60) t = ((b & d) | (b & e) | (d & e)) + 0x8f1bbcdc;
+        else t = (b ^ d ^ e) + 0xca62c1d6;
+        t += n_rol(a, 5) + f + w[i];
+        f = e; e = d; d = n_rol(b, 30); b = a; a = t;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += d; c->h[3] += e; c->h[4] += f;
+}
+
+static void n_sha1init(struct n_sha1 *c)
+{
+    static const uint32_t iv[5] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 };
+    memcpy(c->h, iv, sizeof iv);
+    c->n = 0;
+}
+
+static void n_sha1add(struct n_sha1 *c, const void *v, size_t n)
+{
+    const unsigned char *p = v;
+    while (n--) {
+        c->b[c->n++ % 64] = *p++;
+        if (!(c->n % 64)) n_sha1blk(c, c->b);
+    }
+}
+
+static void n_sha1end(struct n_sha1 *c, unsigned char *out)
+{
+    uint64_t bits = c->n * 8;
+    unsigned char z = 0x80;
+    int i;
+    n_sha1add(c, &z, 1);
+    z = 0;
+    while (c->n % 64 != 56) n_sha1add(c, &z, 1);
+    for (i = 7; i >= 0; i--) { z = bits >> (8 * i); n_sha1add(c, &z, 1); }
+    for (i = 0; i < 20; i++) out[i] = c->h[i / 4] >> (24 - 8 * (i % 4));
+    memset(c, 0, sizeof *c);
+}
+
+static void n_hmac(const unsigned char *key, size_t klen, int n, const void **d, const size_t *l, unsigned char *out)
+{
+    unsigned char k[64], pad[64], in[20];
+    struct n_sha1 c;
+    int i;
+    memset(k, 0, sizeof k);
+    if (klen > 64) { n_sha1init(&c); n_sha1add(&c, key, klen); n_sha1end(&c, k); }
+    else memcpy(k, key, klen);
+    for (i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;
+    n_sha1init(&c); n_sha1add(&c, pad, 64);
+    for (i = 0; i < n; i++) n_sha1add(&c, d[i], l[i]);
+    n_sha1end(&c, in);
+    for (i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;
+    n_sha1init(&c); n_sha1add(&c, pad, 64); n_sha1add(&c, in, 20); n_sha1end(&c, out);
+    memset(k, 0, sizeof k); memset(pad, 0, sizeof pad); memset(in, 0, sizeof in);
+}
+
+/* pbkdf2-hmac-sha1, 4096 rounds */
+static void n_psk(const char *pass, const unsigned char *ssid, size_t slen, unsigned char *psk)
+{
+    unsigned char u[20], t[20], idx[4] = { 0, 0, 0, 0 };
+    size_t pl = strlen(pass);
+    int blk, i, j;
+    for (blk = 1; blk <= 2; blk++) {
+        const void *d[2] = { ssid, idx };
+        size_t l[2] = { slen, 4 };
+        idx[3] = blk;
+        n_hmac((const unsigned char *)pass, pl, 2, d, l, u);
+        memcpy(t, u, 20);
+        for (i = 1; i < 4096; i++) {
+            const void *d1[1] = { u };
+            size_t l1[1] = { 20 };
+            n_hmac((const unsigned char *)pass, pl, 1, d1, l1, u);
+            for (j = 0; j < 20; j++) t[j] ^= u[j];
+        }
+        memcpy(psk + (blk - 1) * 20, t, blk == 1 ? 20 : 12);
+    }
+    memset(u, 0, sizeof u); memset(t, 0, sizeof t);
+}
+
+/* 802.11i prf */
+static void n_prf(const unsigned char *key, size_t klen, const char *label, const unsigned char *data, size_t dlen,
+    unsigned char *out, size_t n)
+{
+    unsigned char zero = 0, i, h[20];
+    size_t done;
+    for (i = 0, done = 0; done < n; i++, done += 20) {
+        const void *d[4] = { label, &zero, data, &i };
+        size_t l[4] = { strlen(label), 1, dlen, 1 };
+        n_hmac(key, klen, 4, d, l, h);
+        memcpy(out + done, h, n - done < 20 ? n - done : 20);
+    }
+    memset(h, 0, sizeof h);
+}
+
+static const unsigned char n_sbox[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,
+    0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,
+    0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,
+    0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,
+    0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,
+    0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+};
+
+static unsigned char n_xt(unsigned char x) { return x << 1 ^ (x & 0x80 ? 0x1b : 0); }
+
+static unsigned char n_mul(unsigned char a, unsigned char b)
+{
+    unsigned char r = 0;
+    for (; b; b >>= 1, a = n_xt(a)) if (b & 1) r ^= a;
+    return r;
+}
+
+static void n_aeskeys(const unsigned char *key, unsigned char rk[176])
+{
+    unsigned char t[4], rc = 1;
+    int i, j;
+    memcpy(rk, key, 16);
+    for (i = 16; i < 176; i += 4) {
+        memcpy(t, rk + i - 4, 4);
+        if (!(i % 16)) {
+            unsigned char u = t[0];
+            t[0] = n_sbox[t[1]] ^ rc; t[1] = n_sbox[t[2]]; t[2] = n_sbox[t[3]]; t[3] = n_sbox[u];
+            rc = n_xt(rc);
+        }
+        for (j = 0; j < 4; j++) rk[i + j] = rk[i + j - 16] ^ t[j];
+    }
+}
+
+static void n_aesdec(const unsigned char rk[176], unsigned char *s)
+{
+    unsigned char inv[256], t[16];
+    int i, r, c;
+    for (i = 0; i < 256; i++) inv[n_sbox[i]] = i;
+    for (i = 0; i < 16; i++) s[i] ^= rk[160 + i];
+    for (r = 9; r >= 0; r--) {
+        for (c = 0; c < 4; c++) for (i = 0; i < 4; i++) t[4 * ((c + i) % 4) + i] = s[4 * c + i];
+        for (i = 0; i < 16; i++) s[i] = inv[t[i]] ^ rk[16 * r + i];
+        if (!r) break;
+        for (c = 0; c < 4; c++) {
+            unsigned char *p = s + 4 * c, a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
+            p[0] = n_mul(a0, 14) ^ n_mul(a1, 11) ^ n_mul(a2, 13) ^ n_mul(a3, 9);
+            p[1] = n_mul(a0, 9) ^ n_mul(a1, 14) ^ n_mul(a2, 11) ^ n_mul(a3, 13);
+            p[2] = n_mul(a0, 13) ^ n_mul(a1, 9) ^ n_mul(a2, 14) ^ n_mul(a3, 11);
+            p[3] = n_mul(a0, 11) ^ n_mul(a1, 13) ^ n_mul(a2, 9) ^ n_mul(a3, 14);
+        }
+    }
+    memset(t, 0, sizeof t);
+}
+
+/* rfc 3394 */
+static int n_unwrap(const unsigned char *kek, const unsigned char *in, int n, unsigned char *out)
+{
+    unsigned char rk[176], a[8], b[16];
+    int i, j, k, m = n / 8, bad = 0;
+    if (n % 8 || n < 16) return -1;
+    n_aeskeys(kek, rk);
+    memcpy(a, in, 8);
+    memcpy(out, in + 8, n);
+    for (j = 5; j >= 0; j--)
+        for (i = m; i >= 1; i--) {
+            unsigned t = m * j + i;
+            memcpy(b, a, 8);
+            for (k = 0; k < 4; k++) b[7 - k] ^= t >> (8 * k);
+            memcpy(b + 8, out + 8 * (i - 1), 8);
+            n_aesdec(rk, b);
+            memcpy(a, b, 8);
+            memcpy(out + 8 * (i - 1), b + 8, 8);
+        }
+    for (i = 0; i < 8; i++) bad |= a[i] ^ 0xa6;
+    memset(rk, 0, sizeof rk); memset(b, 0, sizeof b);
+    return bad ? -1 : 0;
+}
+
+static int n_ctcmp(const unsigned char *a, const unsigned char *b, size_t n)
+{
+    unsigned char d = 0;
+    while (n--) d |= *a++ ^ *b++;
+    return d;
+}
+
+static int n_hex(const char *s, unsigned char *out)
+{
+    int n = 0;
+    for (; s[0] && s[1]; s += 2) {
+        int hi = isdigit((unsigned char)s[0]) ? s[0] - '0' : (s[0] | 32) - 'a' + 10;
+        int lo = isdigit((unsigned char)s[1]) ? s[1] - '0' : (s[1] | 32) - 'a' + 10;
+        out[n++] = hi << 4 | lo;
+    }
+    return n;
+}
+
+static int n_check(const char *what, const unsigned char *got, const char *hex)
+{
+    unsigned char want[64];
+    int n = n_hex(hex, want), ok = !n_ctcmp(got, want, n);
+    printf("%-8s %s\n", what, ok ? "ok" : "FAIL");
+    return !ok;
+}
+
+static int n_test(void)
+{
+    unsigned char k[20], out[64], key[16], unw[16], in[24];
+    struct n_sha1 c;
+    const void *d[1];
+    size_t l[1];
+    int bad = 0;
+    n_sha1init(&c); n_sha1add(&c, "abc", 3); n_sha1end(&c, out);
+    bad |= n_check("sha1", out, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    memset(k, 0x0b, 20); d[0] = "Hi There"; l[0] = 8;
+    n_hmac(k, 20, 1, d, l, out);
+    bad |= n_check("hmac", out, "b617318655057264e28bc0b6fb378c8ef146be00");
+    n_psk("password", (const unsigned char *)"IEEE", 4, out);
+    bad |= n_check("pbkdf2", out, "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e");
+    n_prf(k, 20, "prefix", (const unsigned char *)"Hi There", 8, out, 64);
+    bad |= n_check("prf", out, "bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606e17d8da35402ffee"
+        "75df78c3d31e0f889f012120c0862beb67753e7439ae242edb8373698356cf5a");
+    n_hex("000102030405060708090a0b0c0d0e0f", key);
+    n_hex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5", in);
+    bad |= n_unwrap(key, in, 16, unw) < 0;
+    bad |= n_check("unwrap", unw, "00112233445566778899aabbccddeeff");
+    in[23] ^= 1;
+    printf("%-8s %s\n", "tamper", n_unwrap(key, in, 16, unw) < 0 ? "ok" : "FAIL");
+    bad |= n_unwrap(key, in, 16, unw) == 0;
+    return bad || finish_stdout();
+}
+
+/* ---- net80211 ---- */
+struct n_80211req { char name[16]; unsigned short type; short val; unsigned short len; void *data; };
+struct n_clone { char parent[16]; unsigned short opmode, flags; unsigned char bssid[6], mac[6]; };
+struct n_mlme { unsigned char op, ssidlen; unsigned short reason; unsigned char mac[6], ssid[32]; };
+struct n_scanreq { int flags; unsigned duration, mindwell, maxdwell; int nssid; struct { int len; unsigned char ssid[32]; } ssid[3]; };
+struct n_key {
+    unsigned char type, pad; unsigned short keyix; unsigned char keylen, flags, mac[6];
+    uint64_t rsc, tsc; unsigned char data[32];
+};
+#define N_SIOCIFCREATE2 N_IOWR('i', 124, struct n_ifreq)
+#define N_SIOCS80211 N_IOW('i', 234, struct n_80211req)
+#define N_SIOCG80211 N_IOWR('i', 235, struct n_80211req)
+enum { N_SSID = 1, N_ROAMING = 16, N_PRIVACY = 17, N_DROPUNENC = 18, N_WPAKEY = 19, N_MLME = 21, N_WPA = 26,
+    N_SCANRESULTS = 76, N_APPIE = 95, N_SCANREQ = 103 };
+
+static int n_80211(const char *ifname, int set, int type, int val, void *data, int len)
+{
+    struct n_80211req r;
+    memset(&r, 0, sizeof r);
+    n_name(r.name, ifname);
+    r.type = type; r.val = val; r.len = len; r.data = data;
+    if (ioctl(n_sock(), set ? N_SIOCS80211 : N_SIOCG80211, &r) < 0) return -1;
+    return r.len;
+}
+
+static int n_wlan(const char *parent)
+{
+    struct n_ifreq r;
+    struct n_clone p;
+    memset(&p, 0, sizeof p);
+    n_name(p.parent, parent);
+    p.opmode = 1;
+    memset(&r, 0, sizeof r);
+    n_name(r.name, "wlan");
+    r.u.data = &p;
+    if (ioctl(n_sock(), N_SIOCIFCREATE2, &r) < 0) { perr("wlan on %s", parent); return 1; }
+    puts(r.name);
+    return finish_stdout();
+}
+
+struct n_bss { unsigned char bssid[6], ssid[32], rsn[64]; int ssidlen, rsnlen, rssi, freq; };
+
+static int n_scanlist(const char *ifname, int ask, struct n_bss *bs, int max)
+{
+    static unsigned char buf[24576];
+    int n, i, cnt = 0;
+    if (ask) {
+        struct n_scanreq s;
+        memset(&s, 0, sizeof s);
+        s.flags = 0x2 | 0x10 | 0x40 | 0x10000 | 0x20000;
+        s.duration = 0x7fffffff;
+        if (n_80211(ifname, 1, N_SCANREQ, 0, &s, sizeof s) < 0 && errno != EINPROGRESS) return -1;
+        sleep(4);
+    }
+    if ((n = n_80211(ifname, 0, N_SCANRESULTS, 0, buf, sizeof buf)) < 0) return -1;
+    for (i = 0; i + 40 <= n && cnt < max; ) {
+        unsigned char *e = buf + i, *ie, *end;
+        int len = e[0] | e[1] << 8, ieoff = e[2] | e[3] << 8, ielen = e[4] | e[5] << 8;
+        struct n_bss *b = &bs[cnt];
+        if (len < 40 || i + len > n) break;
+        memset(b, 0, sizeof *b);
+        memcpy(b->bssid, e + 16, 6);
+        b->freq = e[6] | e[7] << 8;
+        b->rssi = (signed char)e[11];
+        b->ssidlen = e[38] > 32 ? 32 : e[38];
+        memcpy(b->ssid, e + ieoff, b->ssidlen);
+        for (ie = e + ieoff + e[38] + e[39], end = ie + ielen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1])
+            if (ie[0] == 48 && ie[1] + 2 <= (int)sizeof b->rsn) { b->rsnlen = ie[1] + 2; memcpy(b->rsn, ie, b->rsnlen); }
+        cnt++;
+        i += len;
+    }
+    return cnt;
+}
+
+/* ccmp + psk only */
+static int n_rsnok(const struct n_bss *b)
+{
+    const unsigned char *p = b->rsn, *e = p + b->rsnlen, ccmp[4] = { 0, 0x0f, 0xac, 4 }, psk[4] = { 0, 0x0f, 0xac, 2 };
+    int n, i, pw = 0, ak = 0;
+    if (b->rsnlen < 8 || p[2] != 1 || p[3] != 0 || memcmp(p + 4, ccmp, 4)) return 0;
+    p += 8;
+    if (p + 2 > e) return 0;
+    n = p[0] | p[1] << 8; p += 2;
+    for (i = 0; i < n && p + 4 <= e; i++, p += 4) pw |= !memcmp(p, ccmp, 4);
+    if (p + 2 > e) return 0;
+    n = p[0] | p[1] << 8; p += 2;
+    for (i = 0; i < n && p + 4 <= e; i++, p += 4) ak |= !memcmp(p, psk, 4);
+    return pw && ak;
+}
+
+static int n_scan(const char *ifname)
+{
+    static struct n_bss bs[64];
+    int n, i;
+    if ((n = n_scanlist(ifname, 1, bs, 64)) < 0) { perr("scan on %s", ifname); return 1; }
+    for (i = 0; i < n; i++)
+        printf("%02x:%02x:%02x:%02x:%02x:%02x %4d %5d %-5s %.*s\n", bs[i].bssid[0], bs[i].bssid[1], bs[i].bssid[2],
+            bs[i].bssid[3], bs[i].bssid[4], bs[i].bssid[5], bs[i].rssi, bs[i].freq,
+            n_rsnok(&bs[i]) ? "wpa2" : bs[i].rsnlen ? "other" : "open", bs[i].ssidlen, bs[i].ssid);
+    return finish_stdout();
+}
+
+/* /etc/net/wifi/SSID, root only */
+static int n_pass(const char *ssid, char *pass, size_t max)
+{
+    char path[128];
+    struct stat st;
+    int fd, n;
+    snprintf(path, sizeof path, "/etc/net/wifi/%s", ssid);
+    if ((fd = open(path, O_RDONLY)) < 0) { perr("%s", path); return -1; }
+    if (fstat(fd, &st) < 0 || st.st_uid != 0 || (st.st_mode & 077)) {
+        fprintf(stderr, "%s: %s: must be root's, mode 600\n", prog, path);
+        close(fd); return -1;
+    }
+    n = read(fd, pass, max - 1);
+    close(fd);
+    if (n < 0) return -1;
+    while (n && (pass[n - 1] == '\n' || pass[n - 1] == '\r')) n--;
+    pass[n] = 0;
+    if (n < 8 || n > 63) { fprintf(stderr, "%s: %s: a passphrase is 8 to 63 characters\n", prog, path); memset(pass, 0, max); return -1; }
+    return 0;
+}
+
+#define N_KI_PAIRWISE 0x0008
+#define N_KI_INSTALL 0x0040
+#define N_KI_ACK 0x0080
+#define N_KI_MIC 0x0100
+#define N_KI_SECURE 0x0200
+#define N_KI_ENC 0x1000
+
+struct n_wpa {
+    char ifname[16];
+    unsigned char mac[6], ap[6], pmk[32], kck[16], kek[16], tk[16], anonce[32], snonce[32], rsn[64], aprsn[64];
+    unsigned char replay[8];
+    int rsnlen, aprsnlen, havereplay, fd;
+    unsigned blen;
+};
+
+static unsigned n_get16(const unsigned char *p) { return p[0] << 8 | p[1]; }
+
+static void n_eapolmic(const unsigned char *kck, unsigned char *body, int n)
+{
+    unsigned char h[20];
+    const void *d[1] = { body };
+    size_t l[1] = { (size_t)n };
+    memset(body + 4 + 77, 0, 16);
+    n_hmac(kck, 16, 1, d, l, h);
+    memcpy(body + 4 + 77, h, 16);
+    memset(h, 0, sizeof h);
+}
+
+static int n_eapolok(const unsigned char *kck, const unsigned char *body, int n)
+{
+    unsigned char copy[2048], want[16];
+    int bad;
+    if (n > (int)sizeof copy) return 0;
+    memcpy(copy, body, n);
+    memcpy(want, body + 4 + 77, 16);
+    n_eapolmic(kck, copy, n);
+    bad = n_ctcmp(copy + 4 + 77, want, 16);
+    memset(copy, 0, sizeof copy);
+    return !bad;
+}
+
+static int n_eapolsend(struct n_wpa *w, unsigned ki, const unsigned char *nonce, const unsigned char *data, int dlen)
+{
+    unsigned char f[14 + 4 + 95 + 64], *b = f + 14, *k = b + 4;
+    int n = 4 + 95 + dlen;
+    if (dlen > 64) return -1;
+    memset(f, 0, sizeof f);
+    memcpy(f, w->ap, 6); memcpy(f + 6, w->mac, 6); f[12] = 0x88; f[13] = 0x8e;
+    b[0] = 1; b[1] = 3; b[2] = (n - 4) >> 8; b[3] = (n - 4) & 0xff;
+    k[0] = 2; k[1] = ki >> 8; k[2] = ki & 0xff;
+    memcpy(k + 5, w->replay, 8);
+    if (nonce) memcpy(k + 13, nonce, 32);
+    k[93] = dlen >> 8; k[94] = dlen & 0xff;
+    if (dlen) memcpy(k + 95, data, dlen);
+    n_eapolmic(w->kck, b, n);
+    return write(w->fd, f, 14 + n) == 14 + n ? 0 : -1;
+}
+
+static int n_setkey(struct n_wpa *w, const unsigned char *key, int ix, int group, const unsigned char *rsc)
+{
+    struct n_key k;
+    int i, r;
+    memset(&k, 0, sizeof k);
+    k.type = 3;
+    k.keyix = group ? ix : 0xffff;
+    k.keylen = 16;
+    k.flags = group ? 0x2 | 0x4 : 0x1 | 0x2;
+    if (group) memset(k.mac, 0xff, 6); else memcpy(k.mac, w->ap, 6);
+    if (rsc) for (i = 0; i < 6; i++) k.rsc |= (uint64_t)rsc[i] << (8 * i);
+    memcpy(k.data, key, 16);
+    r = n_80211(w->ifname, 1, N_WPAKEY, 0, &k, sizeof k);
+    memset(&k, 0, sizeof k);
+    return r < 0 ? -1 : 0;
+}
+
+/* gtk kde: dd len 00 0f ac 01 */
+static int n_gtk(struct n_wpa *w, const unsigned char *kd, int n, const unsigned char *rsc, int needrsn)
+{
+    const unsigned char *p, *e = kd + n, oui[4] = { 0, 0x0f, 0xac, 1 };
+    int gotrsn = 0;
+    for (p = kd; p + 2 <= e && p + 2 + p[1] <= e; p += 2 + p[1]) {
+        if (p[0] == 48) {
+            if (p[1] + 2 != w->aprsnlen || n_ctcmp(p, w->aprsn, w->aprsnlen)) return -2;
+            gotrsn = 1;
+        } else if (p[0] == 0xdd && p[1] >= 6 + 16 && !memcmp(p + 2, oui, 4)) {
+            if (needrsn && !gotrsn) return -2;
+            return n_setkey(w, p + 8, p[6] & 3, 1, rsc);
+        } else if (p[0] == 0xdd && p[1] == 0) break;
+    }
+    return -1;
+}
+
+static int n_replaynew(struct n_wpa *w, const unsigned char *r)
+{
+    if (w->havereplay && memcmp(r, w->replay, 8) <= 0) return 0;
+    memcpy(w->replay, r, 8);
+    w->havereplay = 1;
+    return 1;
+}
+
+static int n_eapol(struct n_wpa *w, const unsigned char *f, int n, int *done)
+{
+    const unsigned char *b = f + 14, *k = b + 4;
+    unsigned ki, dlen;
+    unsigned char kd[256], ptk[48], data[76];
+    int blen, r;
+    if (n < 14 + 4 + 95 || memcmp(f + 6, w->ap, 6) || b[1] != 3 || k[0] != 2) return 0;
+    blen = 4 + n_get16(b + 2);
+    if (blen > n - 14) return 0;
+    ki = n_get16(k + 1);
+    dlen = n_get16(k + 93);
+    if ((ki & 7) != 2 || 95 + dlen > (unsigned)blen - 4) return 0;
+    if ((ki & (N_KI_PAIRWISE | N_KI_ACK | N_KI_MIC)) == (N_KI_PAIRWISE | N_KI_ACK)) {
+        if (w->havereplay && memcmp(k + 5, w->replay, 8) < 0) return 0;
+        memcpy(w->replay, k + 5, 8); w->havereplay = 1;
+        memcpy(w->anonce, k + 13, 32);
+        getrandom(w->snonce, 32, 0);
+        {
+            unsigned char *m1 = memcmp(w->mac, w->ap, 6) < 0 ? w->mac : w->ap, *m2 = m1 == w->mac ? w->ap : w->mac;
+            unsigned char *n1 = memcmp(w->anonce, w->snonce, 32) < 0 ? w->anonce : w->snonce;
+            unsigned char *n2 = n1 == w->anonce ? w->snonce : w->anonce;
+            memcpy(data, m1, 6); memcpy(data + 6, m2, 6); memcpy(data + 12, n1, 32); memcpy(data + 44, n2, 32);
+        }
+        n_prf(w->pmk, 32, "Pairwise key expansion", data, 76, ptk, 48);
+        memcpy(w->kck, ptk, 16); memcpy(w->kek, ptk + 16, 16); memcpy(w->tk, ptk + 32, 16);
+        memset(ptk, 0, sizeof ptk);
+        return n_eapolsend(w, 2 | N_KI_PAIRWISE | N_KI_MIC, w->snonce, w->rsn, w->rsnlen) < 0 ? -1 : 0;
+    }
+    if (!(ki & N_KI_MIC) || !n_eapolok(w->kck, (unsigned char *)b, blen)) return 0;
+    if (!n_replaynew(w, k + 5)) return 0;
+    if (dlen && (!(ki & N_KI_ENC) || dlen < 24 || dlen > sizeof kd + 8 || n_unwrap(w->kek, k + 95, dlen - 8, kd) < 0)) return 0;
+    if (ki & N_KI_PAIRWISE) {
+        if (!(ki & N_KI_INSTALL) || memcmp(k + 13, w->anonce, 32)) return 0;
+        if (n_eapolsend(w, 2 | N_KI_PAIRWISE | N_KI_MIC | N_KI_SECURE, NULL, NULL, 0) < 0) return -1;
+        if (n_setkey(w, w->tk, 0, 0, NULL) < 0) return -1;
+        r = dlen ? n_gtk(w, kd, dlen - 8, k + 61, 1) : -1;
+        memset(kd, 0, sizeof kd);
+        if (r == -2) { errno = EPERM; return -1; }
+        *done = 1;
+        return 0;
+    }
+    if (!dlen) return 0;
+    r = n_gtk(w, kd, dlen - 8, k + 61, 0);
+    memset(kd, 0, sizeof kd);
+    if (r < 0) return 0;
+    return n_eapolsend(w, 2 | N_KI_MIC | N_KI_SECURE, NULL, NULL, 0) < 0 ? -1 : 0;
+}
+
+static int n_join(const char *ifname, const char *ssid)
+{
+    static struct n_bss bs[64];
+    static char buf[65536];
+    struct n_wpa w;
+    struct n_mlme m;
+    struct n_bss *best = NULL;
+    char pass[64];
+    size_t sl = strlen(ssid);
+    int n, i, off = 0, len = 0, done = 0;
+    unsigned char rsn[] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
+    if (sl > 32) { fprintf(stderr, "%s: %s: an ssid is at most 32 bytes\n", prog, ssid); return 1; }
+    memset(&w, 0, sizeof w);
+    if (n_pass(ssid, pass, sizeof pass) < 0) return 1;
+    n_psk(pass, (const unsigned char *)ssid, sl, w.pmk);
+    memset(pass, 0, sizeof pass);
+    n_name(w.ifname, ifname);
+    if (n_mac(ifname, w.mac) < 0) { perr("%s", ifname); goto fail; }
+    n_setflag(ifname, N_IFF_UP, 1);
+    n_80211(ifname, 1, N_ROAMING, 2, NULL, 0);
+    if ((n = n_scanlist(ifname, 1, bs, 64)) < 0) { perr("scan on %s", ifname); goto fail; }
+    for (i = 0; i < n; i++)
+        if (bs[i].ssidlen == (int)sl && !memcmp(bs[i].ssid, ssid, sl) && n_rsnok(&bs[i]) && (!best || bs[i].rssi > best->rssi))
+            best = &bs[i];
+    if (!best) { fprintf(stderr, "%s: %s: no wpa2 network called %s\n", prog, ifname, ssid); goto fail; }
+    memcpy(w.ap, best->bssid, 6);
+    memcpy(w.aprsn, best->rsn, best->rsnlen); w.aprsnlen = best->rsnlen;
+    memcpy(w.rsn, rsn, sizeof rsn); w.rsnlen = sizeof rsn;
+    if ((w.fd = n_bpf(ifname, 0x888e, 0, &w.blen)) < 0) { perr("bpf on %s", ifname); goto fail; }
+    if (w.blen > sizeof buf) w.blen = sizeof buf;
+    if (n_80211(ifname, 1, N_WPA, 2, NULL, 0) < 0 || n_80211(ifname, 1, N_PRIVACY, 1, NULL, 0) < 0 ||
+        n_80211(ifname, 1, N_DROPUNENC, 1, NULL, 0) < 0 || n_80211(ifname, 1, N_APPIE, 208, rsn, sizeof rsn) < 0) {
+        perr("wpa on %s", ifname); goto fail;
+    }
+    memset(&m, 0, sizeof m);
+    m.op = 1; m.ssidlen = sl; memcpy(m.ssid, ssid, sl); memcpy(m.mac, w.ap, 6);
+    if (n_80211(ifname, 1, N_MLME, 0, &m, sizeof m) < 0) { perr("associate with %s", ssid); goto fail; }
+    while (!done) {
+        unsigned char *fr;
+        if ((n = n_frame(w.fd, buf, w.blen, &off, &len, &fr, 10000)) < 0) { perr("%s", ifname); goto fail; }
+        if (!n) { fprintf(stderr, "%s: %s: no handshake from %s; wrong passphrase?\n", prog, ifname, ssid); goto fail; }
+        if (n_eapol(&w, fr, n, &done) < 0) { perr("handshake with %s", ssid); goto fail; }
+    }
+    printf("%s: joined %s (%02x:%02x:%02x:%02x:%02x:%02x)\n", ifname, ssid, w.ap[0], w.ap[1], w.ap[2], w.ap[3], w.ap[4], w.ap[5]);
+    fflush(stdout);
+    for (;;) {
+        unsigned char *fr;
+        if ((n = n_frame(w.fd, buf, w.blen, &off, &len, &fr, -1)) < 0) break;
+        if (n > 0 && n_eapol(&w, fr, n, &done) < 0) break;
+    }
+    perr("%s", ifname);
+fail:
+    memset(&w, 0, sizeof w);
+    return 1;
+}
+
+static int t_net(int argc, char **argv)
+{
+    int c;
+    opts_reset();
+    while ((c = getopts(argc, argv, "", NULL))) ;
+    if (!nops) return n_list(NULL);
+    if (nops == 1 && !strcmp(ops[0], "test")) return n_test();
+    if (nops == 2 && !strcmp(ops[0], "wlan")) return n_wlan(ops[1]);
+    if (nops == 2 && !strcmp(ops[0], "scan")) return n_scan(ops[1]);
+    if (nops == 3 && !strcmp(ops[0], "join")) return n_join(ops[1], ops[2]);
+    if (!strcmp(ops[0], "dhcp")) {
+        int dry = nops == 3 && !strcmp(ops[1], "dry");
+        if (nops != 2 + dry) { fprintf(stderr, "usage: net dhcp [dry] IF\n"); return 2; }
+        return n_dhcp(ops[1 + dry], dry);
+    }
+    if (!strcmp(ops[0], "route")) {
+        if (nops != 2) { fprintf(stderr, "usage: net route GATEWAY|-\n"); return 2; }
+        return n_route(ops[1]);
+    }
+    if (nops == 1) return n_list(ops[0]);
+    if (nops == 3 && !strcmp(ops[1], "del")) return n_addr(ops[0], ops[2], 1);
+    if (nops != 2) { fprintf(stderr, "usage: net [IF [up|down|ADDR/N|del ADDR]] | net route GATEWAY|-\n"); return 2; }
+    if (!strcmp(ops[1], "up")) return n_setflag(ops[0], N_IFF_UP, 1);
+    if (!strcmp(ops[1], "down")) return n_setflag(ops[0], N_IFF_UP, 0);
+    return n_addr(ops[0], ops[1], 0);
+}
+#else
+static int t_net(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    fprintf(stderr, "%s: net: Noel only\n", prog);
+    return 1;
+}
+#endif
 
 /* ---- printenv env ---- */
 
@@ -15978,7 +16981,7 @@ static int t_make(int argc, char **argv)
                 fflush(stdout);
                 {
                     char self[PATH_MAX];
-                    ssize_t l = readlink("/proc/self/exe", self, sizeof self - 1);
+                    ssize_t l = selfexe(self, sizeof self);
                     if (l > 0) { self[l] = 0; execv(self, argv); }
                 }
                 fprintf(stderr, "%s: cannot restart: %s\n", mk_prog, strerror(errno));
@@ -21481,7 +22484,7 @@ static int t_sh(int argc, char **argv)
     }
     sh_rootpid = getpid();
     {
-        ssize_t n = readlink("/proc/self/exe", sh_selfpath, sizeof sh_selfpath - 1);
+        ssize_t n = selfexe(sh_selfpath, sizeof sh_selfpath);
         if (n > 0) { sh_selfpath[n] = 0; if (stat(sh_selfpath, &sh_self) < 0) memset(&sh_self, 0, sizeof sh_self); }
         else snprintf(sh_selfpath, sizeof sh_selfpath, "/bin/sh");
     }
@@ -21765,6 +22768,7 @@ static const struct applet applets[] = {
     { "hexdump", t_hexdump, "[-C] [-n LEN] [-s SKIP] [FILE]", "Dump FILE in hexadecimal." },
     { "hostid", t_hostid, "", "Print the numeric identifier of this machine." },
     { "hostname", t_hostname, "[NAME]", "Print the name of this machine, or set it to NAME." },
+    { "net", t_net, "[IF [up|down|ADDR/N|del ADDR]] | route GW|- | dhcp [dry] IF | wlan DEV | scan IF | join IF SSID | test", "Show or set interfaces, addresses and the default route; dhcp; scan and join wpa2 networks." },
     { "id", t_id, "[OPTION]... [USER]", "Print user and group information for the specified USER, or for the current user." },
     { "install", t_install, "[OPTION]... SOURCE... DIRECTORY", "Copy files and set attributes." },
     { "joey", cmd_joey, "FILE", "Edit FILE." },
@@ -21874,7 +22878,7 @@ static const struct applet *find_applet(const char *name)
 static int install_links(const char *dir)
 {
     char exe[PATH_MAX], target[PATH_MAX], link_path[PATH_MAX], *slash;
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    ssize_t n = selfexe(exe, sizeof exe);
     int i, st = 0;
     if (n < 0) { perr("cannot find myself"); return 1; }
     exe[n] = 0;
