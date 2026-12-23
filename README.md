@@ -77,4 +77,25 @@ Run setuid under any other name (a link to that copy called cat, or "rifle sh"),
 before it does anything else, so only doas ever runs as root. A rule with cmd gets a fixed safe PATH; the others
 keep yours. tests/cases checks doas -C against OpenBSD's doas (opendoas).
 
+net
+---
+
+`net` sets up the network on Noel with nothing else under it: the kernel's own ioctls, the routing socket and bpf.
+
+    net                      the interfaces, their addresses and state
+    net em0 up | down        net em0 10.0.0.2/24 | del 10.0.0.2
+    net route 10.0.0.1       the default route; net route - only deletes it
+    net dhcp em0             dhcp over bpf, before the interface has an address (dhcp dry em0 only asks)
+    net wlan iwm0            makes wlan0 on a wifi card
+    net scan wlan0           the networks in reach
+    net join wlan0 SSID      wpa2-psk with ccmp; the passphrase is /etc/net/wifi/SSID, which only root may read
+
+join has not been tried on a live network yet.
+
+Noel
+----
+
+On Noel (and FreeBSD) `./build.sh` builds rifle the same way, on c.h's FreeBSD system calls, with clang and lld:
+no libc there either. rifle finds itself by kern.proc.pathname there, as it does by /proc/self/exe on Linux.
+
 attic/ has the first version, 29 tools in assembly.
