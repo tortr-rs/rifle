@@ -768,6 +768,12 @@ $X timeout 0.1 sleep 5; echo $?
 $X timeout -s KILL 0.1 sleep 5; echo $?
 $X timeout --preserve-status 0.1 sleep 5; echo $?
 $X timeout 5 nosuchcmd; echo $?
+$X timeout -s USR1 0.2 sh -c 'trap "echo usr1; exit 9" USR1; sleep 1'; echo $?
+TZ=Europe/Paris $X date -d @1782900000 '+%F %T %z %Z'
+TZ=America/New_York $X date -d '2026-01-01 12:00' '+%s %Z'
+TZ=EST5EDT,M3.2.0,M11.1.0 $X date -d '2026-07-01 12:00' '+%s %Z'
+TZ=Europe/Paris $X date -u -d @1782900000 '+%T %Z'
+TZ=Asia/Kolkata $X touch -t 202607011200 f; $X stat -c '%Y' f
 $X timeout 5 /bin/sh -c 'exit 7'; echo $?
 $X timeout 0 true; echo $?
 $X timeout abc true; echo $?

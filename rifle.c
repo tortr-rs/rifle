@@ -2130,13 +2130,14 @@ static char *relative_path(const char *from, const char *to)
 }
 
 /* @SECONDS, 2024-01-31, 2024-01-31 10:20[:30[.123]], now, today, yesterday, tomorrow, "3 days ago", "+2 hours".
- * UTC until rifle reads TZ. 0 on success */
+ * a date is local time unless Z, UTC or +hh[:mm] follows it. 0 on success */
 static int parse_date(const char *s, struct timespec *ts)
 {
     struct timespec now;
     struct tm t;
     long y, mo, d, h = 0, mi = 0, sec = 0;
-    long nsec = 0;
+    long nsec = 0, off = 0;
+    int utc = 0;
     const char *p = s;
     clock_gettime(0, &now);
     while (*p == ' ') p++;
@@ -2168,13 +2169,24 @@ static int parse_date(const char *s, struct timespec *ts)
                 if (*p == ':') { p++; sec = strtol(p, &end, 10); if (end == p) return -1; p = end; }
                 if (*p == '.' || *p == ',') { long f = 0, digits = 0; p++; while (isdigit((unsigned char)*p)) { if (digits < 9) { f = f * 10 + *p - '0'; digits++; } p++; } while (digits++ < 9) f *= 10; nsec = f; }
             }
-            if (*p == 'Z') p++;
+            while (*p == ' ') p++;
+            if (*p == 'Z') p++, utc = 1;
+            else if (!strncasecmp(p, "UTC", 3) || !strncasecmp(p, "GMT", 3)) p += 3, utc = 1;
+            else if ((*p == '+' || *p == '-') && isdigit((unsigned char)p[1]) && isdigit((unsigned char)p[2])) {
+                off = ((p[1] - '0') * 10 + p[2] - '0') * 3600L;
+                end = (char *)p + 3;
+                if (*end == ':') end++;
+                if (isdigit((unsigned char)end[0]) && isdigit((unsigned char)end[1])) off += ((end[0] - '0') * 10 + end[1] - '0') * 60, end += 2;
+                if (*p == '-') off = -off;
+                p = end; utc = 1;
+            }
             while (*p == ' ') p++;
             if (*p) return -1;
             if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || sec > 61) return -1;
             memset(&t, 0, sizeof t);
             t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = d; t.tm_hour = h; t.tm_min = mi; t.tm_sec = sec;
-            ts->tv_sec = timegm(&t); ts->tv_nsec = nsec;
+            t.tm_isdst = -1;
+            ts->tv_sec = utc ? timegm(&t) - off : mktime(&t); ts->tv_nsec = nsec;
             return 0;
         }
     }
@@ -2209,7 +2221,7 @@ static int parse_date(const char *s, struct timespec *ts)
             while (isalpha((unsigned char)*p) && i < 63) word[i++] = tolower(*p++);
             word[i] = 0;
             if (!word[0]) return -1;
-            if (!strcmp(word, "now") || !strcmp(word, "today")) { if (word[0] == 't') ts->tv_sec -= ts->tv_sec % 86400; }
+            if (!strcmp(word, "now") || !strcmp(word, "today")) ;
             else if (!strcmp(word, "yesterday")) total -= 86400;
             else if (!strcmp(word, "tomorrow")) total += 86400;
             else if (!strcmp(word, "ago")) total = -total;
@@ -2725,7 +2737,8 @@ static int parse_stamp(const char *s, struct timespec *ts)
         memset(&t, 0, sizeof t);
         t.tm_year = year - 1900; t.tm_mon = mo - 1; t.tm_mday = d; t.tm_hour = h; t.tm_min = mi; t.tm_sec = sec;
     }
-    ts->tv_sec = timegm(&t); ts->tv_nsec = 0;
+    t.tm_isdst = -1;
+    ts->tv_sec = mktime(&t); ts->tv_nsec = 0;
     return 0;
 }
 
@@ -6795,9 +6808,10 @@ static void ls_time(const struct stat *st, char *out)
     long ns = L.sortu ? st->st_atime_nsec : L.sortc ? st->st_ctime_nsec : st->st_mtime_nsec;
     struct tm tm;
     time_t now = time(NULL);
-    struct tm *g = gmtime(&t);
+    struct tm *g = localtime(&t);
+    if (!g) { sprintf(out, "%lld", (long long)t); return; }
     tm = *g;
-    if (L.full) strftime(out, 64, "%Y-%m-%d %H:%M:%S", &tm), sprintf(out + strlen(out), ".%09ld +0000", ns);
+    if (L.full) strftime(out, 48, "%Y-%m-%d %H:%M:%S", &tm), sprintf(out + strlen(out), ".%09ld", ns), strftime(out + strlen(out), 8, " %z", &tm);
     else if (L.timestyle_long) strftime(out, 64, "%Y-%m-%d %H:%M", &tm);
     else if (L.timestyle_iso) strftime(out, 64, (t > now - 15778476 && t < now + 3600) ? "%m-%d %H:%M" : "%Y-%m-%d ", &tm);
     else if (t > now - 15778476 && t < now + 3600) strftime(out, 64, "%b %e %H:%M", &tm);
@@ -7115,9 +7129,11 @@ static const char *st_kind(mode_t m)
 
 static void st_time(char *out, time_t t, long ns)
 {
-    struct tm *g = gmtime(&t);
-    strftime(out, 48, "%Y-%m-%d %H:%M:%S", g);
-    sprintf(out + strlen(out), ".%09ld +0000", ns);
+    struct tm *g = localtime(&t);
+    if (!g) { sprintf(out, "%lld", (long long)t); return; }
+    strftime(out, 40, "%Y-%m-%d %H:%M:%S", g);
+    sprintf(out + strlen(out), ".%09ld", ns);
+    strftime(out + strlen(out), 8, " %z", g);
 }
 
 static void st_perm(mode_t m, char *s) { mode_string(m, s + 1); s[0] = ls_type(m); }
@@ -7438,6 +7454,11 @@ static int t_df(int argc, char **argv)
 
 /* ---- date ---- */
 
+static int date_zone(char *o, const struct tm *tm)     /* +hh:mm */
+{
+    long m = labs(tm->tm_gmtoff) / 60;
+    return sprintf(o, "%c%02ld:%02ld", tm->tm_gmtoff < 0 ? '-' : '+', m / 60, m % 60);
+}
 static int t_date(int argc, char **argv)
 {
     static const struct opt lo[] = { { "date", 1, 'd' }, { "utc", 0, 'u' }, { "universal", 0, 'u' }, { "reference", 1, 'r' }, { "iso-8601", 2, 'I' },
@@ -7452,7 +7473,7 @@ static int t_date(int argc, char **argv)
     opts_reset();
     while ((c = getopts(argc, argv, "d:ur:I::Rs:", lo)))
         switch (c) {
-        case 'd': ds = optarg; break; case 'r': ref = optarg; break; case 'u': break;
+        case 'd': ds = optarg; break; case 'r': ref = optarg; break; case 'u': setenv("TZ", "UTC0", 1); break;
         case 'I': haveiso = 1; iso = optarg; break; case 'R': rfc = 1; break;
         case 's': die(1, "cannot set date: Operation not permitted"); break;
         default: break;
@@ -7476,13 +7497,14 @@ static int t_date(int argc, char **argv)
         else if (!strcmp(iso, "ns")) fmt = "%Y-%m-%dT%H:%M:%S,%N%z";
         else die(1, "invalid argument '%s' for '--iso-8601'", iso);
     }
-    tm = *gmtime(&ts.tv_sec);
+    if (!localtime(&ts.tv_sec)) die(1, "time %lld is out of range", (long long)ts.tv_sec);
+    tm = *localtime(&ts.tv_sec);
     o = f2;
     for (p = fmt; *p && o < f2 + sizeof f2 - 24; p++) {
         if (p[0] == '%' && p[1] == 'N') { o += sprintf(o, "%09ld", ts.tv_nsec); p++; }
         else if (p[0] == '%' && p[1] == '%') { *o++ = '%'; *o++ = '%'; p++; }
-        else if (p[0] == '%' && p[1] == ':' && p[2] == 'z') { o += sprintf(o, "+00:00"); p += 2; }
-        else if (p[0] == '%' && p[1] == 'z' && haveiso) { o += sprintf(o, "+00:00"); p++; }
+        else if (p[0] == '%' && p[1] == ':' && p[2] == 'z') { o += date_zone(o, &tm); p += 2; }
+        else if (p[0] == '%' && p[1] == 'z' && haveiso) { o += date_zone(o, &tm); p++; }
         else if (p[0] == '%' && p[1] == 'U') { o += sprintf(o, "%02d", (tm.tm_yday + 7 - tm.tm_wday) / 7); p++; }
         else if (p[0] == '%' && p[1] == 'W') { o += sprintf(o, "%02d", (tm.tm_yday + 7 - (tm.tm_wday + 6) % 7) / 7); p++; }
         else *o++ = *p;
@@ -7591,7 +7613,7 @@ static int parse_secs(const char *s, double *out)
 static double mono(void)
 {
     struct timespec t;
-    clock_gettime(1, &t);
+    clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
@@ -7624,14 +7646,14 @@ static int t_timeout(int argc, char **argv)
     start = mono();
     limit = dur ? start + dur : 0;
     for (;;) {
-        pid_t r = waitpid(pid, &st, 1);
+        pid_t r = waitpid(pid, &st, WNOHANG);
         if (r == pid) break;
         if (r < 0 && errno != EINTR) die(125, "waitpid: %s", strerror(errno));
         if (limit && mono() >= limit) {
             if (!killed_by_us) {
                 if (verbose) fprintf(stderr, "%s: sending signal %d to command '%s'\n", prog, sig, ops[1]);
                 kill(pid, sig);
-                if (sig != 9 && sig != 19) kill(pid, 18);
+                if (sig != SIGKILL && sig != SIGSTOP) kill(pid, SIGCONT);
                 killed_by_us = 1;
                 if (kill_after > 0) limit = mono() + kill_after; else limit = 0;
             } else {
@@ -10691,35 +10713,45 @@ static int t_dir(int argc, char **argv)
 
 /* ---- kill ---- */
 
+#ifdef __FreeBSD__
+static const char *const signames[] = { NULL, "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS", "PIPE",
+    "ALRM", "TERM", "URG", "STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2",
+    "THR", "LIBRT" };
+#define RTMIN 65
+#define RTMAX 126
+#else
 static const char *const signames[] = { NULL, "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE",
     "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "POLL", "PWR", "SYS" };
+#define RTMIN 34
+#define RTMAX 64
+#endif
 #define NSIGNAMES ((int)(sizeof signames / sizeof signames[0]))
 
 static int sig_number(const char *s)
 {
     unsigned long n;
     int i;
-    if (parse_ulong(s, &n)) return n < 65 ? (int)n : -1;
+    if (parse_ulong(s, &n)) return n <= RTMAX ? (int)n : -1;
     if (!strncasecmp(s, "SIG", 3)) s += 3;
     for (i = 1; i < NSIGNAMES; i++) if (!strcasecmp(s, signames[i])) return i;
     if (!strcasecmp(s, "EXIT")) return 0;
-    if (!strcasecmp(s, "IO")) return 29;
-    if (!strcasecmp(s, "CLD")) return 17;
+    if (!strcasecmp(s, "IO") || !strcasecmp(s, "POLL")) return SIGIO;
+    if (!strcasecmp(s, "CLD")) return SIGCHLD;
     if (!strcasecmp(s, "IOT")) return 6;
-    if (!strcasecmp(s, "RTMIN")) return 34;
-    if (!strcasecmp(s, "RTMAX")) return 64;
-    if (!strncasecmp(s, "RTMIN+", 6) && parse_ulong(s + 6, &n) && n < 31) return 34 + n;
-    if (!strncasecmp(s, "RTMAX-", 6) && parse_ulong(s + 6, &n) && n < 31) return 64 - n;
+    if (!strcasecmp(s, "RTMIN")) return RTMIN;
+    if (!strcasecmp(s, "RTMAX")) return RTMAX;
+    if (!strncasecmp(s, "RTMIN+", 6) && parse_ulong(s + 6, &n) && n < 31) return RTMIN + n;
+    if (!strncasecmp(s, "RTMAX-", 6) && parse_ulong(s + 6, &n) && n < 31) return RTMAX - n;
     return -1;
 }
 
 static const char *sig_name(int n, char *buf)
 {
     if (n > 0 && n < NSIGNAMES) return signames[n];
-    if (n == 34) return "RTMIN";
-    if (n == 64) return "RTMAX";
-    if (n > 34 && n < 49) { sprintf(buf, "RTMIN+%d", n - 34); return buf; }
-    if (n > 49 && n < 64) { sprintf(buf, "RTMAX-%d", 64 - n); return buf; }
+    if (n == RTMIN) return "RTMIN";
+    if (n == RTMAX) return "RTMAX";
+    if (n > RTMIN && n <= (RTMIN + RTMAX) / 2) { sprintf(buf, "RTMIN+%d", n - RTMIN); return buf; }
+    if (n > RTMIN && n < RTMAX) { sprintf(buf, "RTMAX-%d", RTMAX - n); return buf; }
     return NULL;
 }
 
@@ -10731,7 +10763,7 @@ static int t_kill(int argc, char **argv)
         int table = argv[1][1] == 't' || argv[1][2] == 't';
         if (argc == 2) {
             int n, col = 0, w;
-            for (n = 1; n < 65; n++) {
+            for (n = 1; n <= RTMAX; n++) {
                 const char *s = sig_name(n, nb);
                 if (!s) continue;
                 if (table) { printf("%2d %-8s%s", n, s, ++col % 4 ? "" : "\n"); continue; }
@@ -12425,7 +12457,7 @@ static int t_stty(int argc, char **argv)
     if (ioctl(fd, 0x802c542a, &t) < 0) { say("%s: %s", dev ? dev : "'standard input'", strerror(errno)); return 1; }
     st_norm(&t);
     orig = t;
-    if (ioctl(fd, 0x5413, &ws) == 0) havews = 1;
+    if (ioctl(fd, TIOCGWINSZ, &ws) == 0) havews = 1;
     if ((all || save) && ns) die(1, "when specifying an output style, modes may not be set");
     if (all && save) die(1, "the options for verbose and stty-readable output styles are\nmutually exclusive");
     if (save) {
@@ -12489,7 +12521,7 @@ static int t_stty(int argc, char **argv)
                 n = strtol(sv[++i], &e, 0);
                 if (*e || n < 0) die(1, "invalid integer argument: '%s'", sv[i]);
                 if (s[0] == 'r') ws.r = n; else ws.c = n;
-                ioctl(fd, 0x5414, &ws);
+                ioctl(fd, TIOCSWINSZ, &ws);
                 continue;
             }
             if (!strcmp(s, "line")) {
