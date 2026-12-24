@@ -17120,7 +17120,11 @@ static int t_make(int argc, char **argv)
 #define da_DOAS_CONFD "/etc/doas.d"
 #endif
 #ifndef da_DOAS_SHADOW
+#ifdef __FreeBSD__
+#define da_DOAS_SHADOW "/etc/master.passwd"
+#else
 #define da_DOAS_SHADOW "/etc/shadow"
+#endif
 #endif
 #ifndef da_DOAS_TSDIR
 #define da_DOAS_TSDIR "/run/doas"
