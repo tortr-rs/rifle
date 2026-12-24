@@ -11005,6 +11005,35 @@ enum { UT_EMPTY, UT_RUN_LVL, UT_BOOT_TIME, UT_NEW_TIME, UT_OLD_TIME, UT_INIT, UT
 
 struct ut { int type, pid, term, exit; long sec; char line[33], id[5], user[33], host[257]; };
 
+#ifdef __FreeBSD__
+/* utx.active: packed records of 197 bytes, numbers big-endian, the time in microseconds */
+static int ut_read(const char *file, struct ut **out)
+{
+    static const char types[] = { UT_EMPTY, UT_BOOT_TIME, UT_OLD_TIME, UT_NEW_TIME, UT_USER, UT_INIT, UT_LOGIN, UT_DEAD };
+    unsigned char rec[197];
+    struct ut *v = NULL;
+    int n = 0, k, fd = open(file ? file : "/var/run/utx.active", O_RDONLY);
+    *out = NULL;
+    if (fd < 0 && !file && errno == ENOENT) return 0;
+    if (fd < 0) { perr("%s", file ? file : "/var/run/utx.active"); return -1; }
+    while (read(fd, rec, sizeof rec) == (ssize_t)sizeof rec) {
+        struct ut *u;
+        uint64_t t = 0;
+        v = xrealloc(v, (n + 1) * sizeof *v);
+        u = &v[n++];
+        memset(u, 0, sizeof *u);
+        u->type = rec[0] < sizeof types ? types[rec[0]] : UT_EMPTY;
+        for (k = 1; k < 9; k++) t = t << 8 | rec[k];
+        u->sec = t / 1000000;
+        memcpy(u->id, rec + 9, 4);
+        u->pid = (int)((uint32_t)rec[17] << 24 | rec[18] << 16 | rec[19] << 8 | rec[20]);
+        memcpy(u->user, rec + 21, 32); memcpy(u->line, rec + 53, 16); memcpy(u->host, rec + 69, 128);
+    }
+    close(fd);
+    *out = v;
+    return n;
+}
+#else
 static int ut_read(const char *file, struct ut **out)
 {
     unsigned char rec[384];
@@ -11030,6 +11059,7 @@ static int ut_read(const char *file, struct ut **out)
     *out = v;
     return n;
 }
+#endif
 
 /* a login that has no process left is stale, the way gnulib's read_utmp drops it */
 static int ut_alive(const struct ut *u)
@@ -14122,7 +14152,20 @@ static void proc_comm(int pid, char *buf, int sz)
 {
     int n = proc_slurp(pid, "comm", buf, sz);
     if (n > 0 && buf[n - 1] == '\n') buf[n - 1] = 0;
-    else if (n <= 0) buf[0] = 0;
+    else if (n <= 0) {      /* Noel's linprocfs has the name in stat only: PID (NAME) S ... */
+        char st[1024], *a, *b;
+        buf[0] = 0;
+        if (proc_slurp(pid, "stat", st, sizeof st) <= 0) return;
+        if (!(a = strchr(st, '(')) || !(b = strrchr(st, ')'))) return;
+        *b = 0;
+        strncpy(buf, a + 1, sz - 1); buf[sz - 1] = 0;
+        /* the name is the link's target: a rifle tool goes by its argv[0] */
+        if (!strcmp(buf, "rifle") && proc_slurp(pid, "cmdline", st, sizeof st) > 0) {
+            a = strrchr(st, '/'); a = a ? a + 1 : st;
+            if (*a == '-') a++;
+            if (*a) { strncpy(buf, a, sz - 1); buf[sz - 1] = 0; }
+        }
+    }
 }
 
 /* cmdline with NULs turned to spaces; falls back to comm for kernel threads */
