@@ -15347,7 +15347,7 @@ struct mk_target {
     struct mk_recipe *use;
     char *stem;
     struct timespec mtime;
-    struct mk_target *rule_file;   /* not used */
+    struct mk_target *more;        /* the next :: rule of the same name */
 };
 enum { mk_S_NEW, mk_S_VISITING, mk_S_READY, mk_S_RUNNING, mk_S_DONE, mk_S_FAILED };
 static struct mk_target *mk_ttab[1024];
@@ -15366,6 +15366,17 @@ static struct mk_target *mk_target_get(const char *name)
     t->name = mk_xstrdup(name);
     h = mk_hash(name, strlen(name)) & 1023; t->hnext = mk_ttab[h]; mk_ttab[h] = t;
     return t;
+}
+/* the target a rule line is about: every :: rule after the first has one of its own, chained to the first */
+static struct mk_target *mk_rule_target(const char *name, int dbl)
+{
+    struct mk_target *t = mk_target_get(name), *m;
+    if (!dbl) return t;
+    if (!t->double_colon) { t->double_colon = 1; return t; }
+    m = mk_xmalloc(sizeof *m); memset(m, 0, sizeof *m);
+    m->name = t->name; m->double_colon = 1;
+    while (t->more) t = t->more;
+    return t->more = m;
 }
 static void mk_add_dep(struct mk_target *t, struct mk_target *d, int oo)
 {
@@ -15716,7 +15727,7 @@ static void mk_rule_line(struct mk_reader *r, char *line, const char *colon, int
                     mk_warn_at(r->file, line_no, "target '%s' doesn't match the target pattern", targets.v[i]);
                     continue;
                 }
-                t = mk_target_get(targets.v[i]);
+                t = mk_rule_target(targets.v[i], dbl);
                 t->is_target = 1;
                 for (k = 0; k < pre.n; k++) {
                     struct mk_buf bb = { 0 };
@@ -15761,7 +15772,7 @@ static void mk_rule_line(struct mk_reader *r, char *line, const char *colon, int
         r->cur_recipe = mk_recipe_new(r->file, line_no);
         if (recipe_text) mk_recipe_add(r->cur_recipe, mk_skip_ws(recipe_text), r->file, line_no);
         for (i = 0; i < targets.n; i++) {
-            struct mk_target *t = mk_target_get(targets.v[i]);
+            struct mk_target *t = mk_rule_target(targets.v[i], dbl);
             int k;
             const char *n = t->name;
             if (!strcmp(n, ".PHONY")) { for (k = 0; k < pre.n; k++) mk_target_get(pre.v[k])->phony = 1; continue; }
@@ -15775,7 +15786,6 @@ static void mk_rule_line(struct mk_reader *r, char *line, const char *colon, int
             if (!strcmp(n, ".EXPORT_ALL_VARIABLES")) { mk_export_all = 1; continue; }
             if (!strcmp(n, ".INTERMEDIATE") || !strcmp(n, ".SECONDEXPANSION") || !strcmp(n, ".ONESHELL") || !strcmp(n, ".LOW_RESOLUTION_TIME") || !strcmp(n, ".NOTINTERMEDIATE")) continue;
             t->is_target = 1;
-            if (dbl) t->double_colon = 1;
             for (k = 0; k < pre.n; k++) mk_add_dep(t, mk_target_get(pre.v[k]), 0);
             for (k = 0; k < oo.n; k++) mk_add_dep(t, mk_target_get(oo.v[k]), 1);
             if (!mk_default_goal && (!mk_is_special(n) || strchr(n, '/')) && n[0] != '.') mk_default_goal = mk_xstrdup(n);
@@ -16496,7 +16506,8 @@ static void mk_wait_one(void)
 
 /* ---- deciding ---- */
 
-static int mk_consider(struct mk_target *t, struct mk_target *parent)
+static int mk_consider(struct mk_target *t, struct mk_target *parent);
+static int mk_consider_rule(struct mk_target *t, struct mk_target *parent)
 {
     struct mk_dep *d;
     int pending = 0, failed = 0, need;
@@ -16529,7 +16540,7 @@ static int mk_consider(struct mk_target *t, struct mk_target *parent)
     t->state = mk_S_READY;
     if (failed) { t->state = mk_S_FAILED; return mk_S_FAILED; }
     if (pending) return mk_S_READY;
-    need = mk_always_make || t->phony || !t->exists;
+    need = mk_always_make || t->phony || !t->exists || (t->double_colon && !t->alldeps);
     for (d = t->alldeps; d && !need; d = d->next) {
         if (d->order_only) continue;
         if (d->t->remade && (!d->t->exists || mk_ts_newer(d->t->mtime, t->mtime) || !t->exists)) need = 1;
@@ -16556,13 +16567,30 @@ static int mk_consider(struct mk_target *t, struct mk_target *parent)
     mk_start_job(t);
     return t->state;
 }
+/* t, and its other :: rules one after another */
+static int mk_consider(struct mk_target *t, struct mk_target *parent)
+{
+    struct mk_target *m;
+    int s = mk_consider_rule(t, parent);
+    if (t->state == mk_S_VISITING) return s;
+    for (m = t->more; m && s == mk_S_DONE; m = m->more) {
+        int had = m->remade;
+        m->phony = t->phony; m->silent = t->silent; m->ignore = t->ignore; m->precious = t->precious;
+        m->tvars = t->tvars; m->ntvars = t->ntvars;
+        s = mk_consider_rule(m, parent);
+        if (m->state == mk_S_VISITING) return s;
+        if (m->ran) t->ran = 1;
+        if (m->remade && (!had || !t->remade)) { t->remade = 1; mk_restat(t); }
+    }
+    return s;
+}
 static int mk_ran_under(struct mk_target *t, int depth)
 {
     struct mk_dep *d;
     if (t->ran) return 1;
     if (depth > 200) return 0;
     for (d = t->alldeps; d; d = d->next) if (mk_ran_under(d->t, depth + 1)) return 1;
-    return 0;
+    return t->more ? mk_ran_under(t->more, depth) : 0;
 }
 
 /* make the goals; quiet: no "up to date" talk (for included makefiles) */

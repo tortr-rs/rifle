@@ -182,3 +182,7 @@ printf '.POSIX:\nall:\n\t@echo $(CC) [$(CFLAGS)] $(.SHELLFLAGS)\n' > Makefile; $
 printf '.POSIX:\nX = a \\\n  b\nall:\n\t@echo "[$(X)]"\n' > Makefile; $X make
 printf '.POSIX:\nall:\n\t@false; echo not reached\n' > Makefile; $X make
 printf 'all:\n\t@false; echo reached without .POSIX\n' > Makefile; $X make
+# every :: rule of a name runs, in order, each with its own prerequisites
+printf 'install lib:: a\n\t@echo one $@ $^\ninstall dev:: b c\n\t@echo two $@ $^\ninstall::\n\t@echo three\na b c:\n\t@echo dep $@\n' > Makefile; $X make install; $X make lib dev
+printf 'x::\n\t@echo x1\nx:: s\n\t@echo x2; touch x\ns:\n\ttouch s\n' > Makefile; $X make; $X make
+printf 'bad::\n\t@echo b1; false\nbad::\n\t@echo never\n' > Makefile; $X make
