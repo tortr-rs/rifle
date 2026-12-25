@@ -80,17 +80,29 @@ keep yours. tests/cases checks doas -C against OpenBSD's doas (opendoas).
 net
 ---
 
-`net` sets up the network on Noel with nothing else under it: the kernel's own ioctls, the routing socket and bpf.
+`net` is the network on Noel, with nothing else under it: the kernel's own ioctls, the routing socket and bpf.
 
+    net run                  look after every interface: this is what the net service runs
+    net status [IF]          what it is doing
     net                      the interfaces, their addresses and state
-    net em0 up | down        net em0 10.0.0.2/24 | del 10.0.0.2
-    net route 10.0.0.1       the default route; net route - only deletes it
-    net dhcp em0             dhcp over bpf, before the interface has an address (dhcp dry em0 only asks)
-    net wlan iwm0            makes wlan0 on a wifi card
-    net scan wlan0           the networks in reach
-    net join wlan0 SSID      wpa2-psk with ccmp; the passphrase is /etc/net/wifi/SSID, which only root may read
 
-join has not been tried on a live network yet.
+`net run` makes a wlan on every card, joins the strongest network it knows, asks for an address wherever there is a link,
+renews it, writes /etc/resolv.conf, and moves the default route to a cable when there is one and back when it goes.
+
+    net scan wlan0           the networks in reach, strongest first
+    net save SSID            know a network, the passphrase from standard input, empty for an open one
+    net forget SSID          net known lists them; each is a file in /etc/net/wifi, root's own
+
+WPA2 with CCMP, hidden and open networks. A key that is in is never put in again (KRACK).
+
+/etc/net/IF is for one interface what is wanted in place of DHCP, a line each: `address 10.0.0.2/24`, `route 10.0.0.1`,
+`dns 9.9.9.9`, or `off`. /etc/net/resolv.conf is used as it is, whatever the router says. `net reload` reads it all again.
+
+    net em0 up | down        by hand: net em0 10.0.0.2/24 | del 10.0.0.2
+    net route 10.0.0.1       the default route; net route - only deletes it
+    net dhcp em0             once; net dhcp dry em0 only asks
+    net wlan iwm0            a wlan on a card
+    net test                 the crypto against its published vectors; tests/net-peer.py is a hostile access point
 
 Noel
 ----

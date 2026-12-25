@@ -2658,7 +2658,8 @@ static int t_net(int argc, char **argv)
     }
     if (nops == 1) return n_list(ops[0]);
     if (nops == 3 && !strcmp(ops[1], "del")) return n_addr(ops[0], ops[2], 1);
-    if (nops != 2) { fprintf(stderr, "usage: net [IF [up|down|ADDR/N|del ADDR]] | net route GATEWAY|-\n"); return 2; }
+    if (nops != 2) { fprintf(stderr, "usage: net [IF [up|down|ADDR/N|del ADDR]] | net run | reload | status [IF] | known | save SSID | forget SSID\n"
+        "       net scan IF | net route GATEWAY|- | net dhcp [dry] IF | net wlan CARD\n"); return 2; }
     if (!strcmp(ops[1], "up")) return n_setflag(ops[0], N_IFF_UP, 1);
     if (!strcmp(ops[1], "down")) return n_setflag(ops[0], N_IFF_UP, 0);
     return n_addr(ops[0], ops[1], 0);
