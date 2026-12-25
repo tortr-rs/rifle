@@ -23006,6 +23006,18 @@ static int install_links(const char *dir)
     return st;
 }
 
+#ifdef __FreeBSD__
+/* the path the kernel ran, AT_EXECPATH after the environment: su and login give a shell a name of theirs */
+static const char *exec_name(void)
+{
+    char **e = environ;
+    long *x;
+    while (*e) e++;
+    for (x = (long *)(e + 1); x[0]; x += 2) if (x[0] == 15) return base_of((char *)x[1]);
+    return "";
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const char *name = base_of(argv[0]);
@@ -23036,7 +23048,11 @@ int main(int argc, char **argv)
         name = base_of(argv[0]);
     }
     if (name[0] == '-' && !strcmp(name + 1, "sh")) { sh_login = 1; name++; }   /* -sh: a login shell */
-    if (!(a = find_applet(name))) { prog = name; die(127, "not a tool in rifle"); }
+    a = find_applet(name);
+#ifdef __FreeBSD__
+    if (!a && !strcmp(exec_name(), "sh")) { sh_login = name[0] == '-'; a = find_applet("sh"); }
+#endif
+    if (!a) { prog = name; die(127, "not a tool in rifle"); }
     prog = a->name; tool_usage = a->usage; tool_about = a->about;
     argv[0] = (char *)a->name;
     rc = a->fn(argc, argv);
