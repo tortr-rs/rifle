@@ -23787,7 +23787,7 @@ static const struct applet applets[] = {
     { "hexdump", t_hexdump, "[-C] [-n LEN] [-s SKIP] [FILE]", "Dump FILE in hexadecimal." },
     { "hostid", t_hostid, "", "Print the numeric identifier of this machine." },
     { "hostname", t_hostname, "[NAME]", "Print the name of this machine, or set it to NAME." },
-    { "net", t_net, "[IF [up|down|ADDR/N|del ADDR]] | route GW|- | dhcp [dry] IF | wlan DEV | scan IF | join IF SSID | test", "Show or set interfaces, addresses and the default route; dhcp; scan and join wpa2 networks." },
+    { "net", t_net, "[IF [up|down|ADDR/N|del ADDR]] | route GW|- | dhcp [dry] IF | wlan DEV | scan IF | run | status | save SSID | forget SSID | known | test", "Look after the network: cables, dhcp and Wi-Fi; or show and set interfaces and routes by hand." },
     { "id", t_id, "[OPTION]... [USER]", "Print user and group information for the specified USER, or for the current user." },
     { "install", t_install, "[OPTION]... SOURCE... DIRECTORY", "Copy files and set attributes." },
     { "joey", cmd_joey, "FILE", "Edit FILE." },
