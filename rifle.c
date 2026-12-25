@@ -1862,14 +1862,12 @@ static int t_tty(int argc, char **argv)
 {
     static const struct opt lo[] = { { "silent", 0, 's' }, { "quiet", 0, 's' }, { NULL, 0, 0 } };
     int c, silent = 0;
-    char name[PATH_MAX];
-    ssize_t n;
+    char *name;
     usage_status = 2;
     opts_reset();
     while ((c = getopts(argc, argv, "s", lo))) silent = 1;
     if (nops) extra_operand(ops[0]);
-    if (isatty(0) && (n = readlink("/proc/self/fd/0", name, sizeof name - 1)) > 0) {
-        name[n] = 0;
+    if (isatty(0) && (name = ttyname(0))) {
         if (!silent) puts(name);
         return finish_stdout() ? 3 : 0;
     }
@@ -11064,7 +11062,14 @@ static int ut_read(const char *file, struct ut **out)
 /* a login that has no process left is stale, the way gnulib's read_utmp drops it */
 static int ut_alive(const struct ut *u)
 {
+#ifdef __FreeBSD__
+    /* security.bsd.see_other_uids=0 hides the login process. login takes its record away itself, a boot takes them all */
+    char d[48];
+    snprintf(d, sizeof d, "/dev/%s", u->line);
+    return !u->line[0] || access(d, F_OK) == 0;
+#else
     return u->pid <= 0 || kill(u->pid, 0) == 0 || errno != ESRCH;
+#endif
 }
 static int ut_isuser(const struct ut *u) { return u->user[0] && u->type == UT_USER && ut_alive(u); }
 
