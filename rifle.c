@@ -944,10 +944,10 @@ static int n_rt(int type, const char *gw)
     memset(buf, 0, sizeof buf);
     h->version = 5; h->type = type; h->seq = 1;
     h->flags = 0x1 | 0x2 | 0x800;
-    h->addrs = 0x1 | 0x2 | 0x4;
+    h->addrs = gw ? 0x1 | 0x2 | 0x4 : 0x1 | 0x4;       /* a gateway of 0 would have to be the route's */
     for (i = 0; i < 3; i++) { s[i].sin_len = sizeof *s; s[i].sin_family = AF_INET; }
     if (gw && !inet_aton(gw, &s[1].sin_addr)) { fprintf(stderr, "%s: %s: not an address\n", prog, gw); return -1; }
-    h->msglen = n = sizeof buf;
+    h->msglen = n = gw ? sizeof buf : sizeof buf - sizeof *s;
     if ((fd = socket(N_PF_ROUTE, SOCK_RAW, 0)) < 0) { perr("routing socket"); return -1; }
     i = write(fd, buf, n);
     close(fd);
@@ -1051,46 +1051,68 @@ static unsigned short n_cksum(const unsigned char *p, int n)
     return ~s & 0xffff;
 }
 
-struct n_lease { struct in_addr addr, mask, router, server, dns[3]; unsigned secs; int ndns; };
+static long long n_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
 
-static int n_dhcpsend(int fd, const unsigned char *mac, unsigned xid, int type, const struct n_lease *l)
+struct n_lease { struct in_addr addr, mask, router, server, dns[3]; unsigned secs, t1, t2; int ndns; char domain[128]; };
+
+enum { N_DISC, N_REQ, N_AGAIN, N_RENEW, N_REBIND };
+
+/* AGAIN asks for the address it had; RENEW and REBIND are sent from it */
+static int n_dhcpmake(unsigned char *b, const unsigned char *mac, unsigned xid, int what, const struct n_lease *l)
+{
+    static const unsigned char want[] = { 1, 3, 6, 15, 51, 54, 58, 59 };
+    unsigned char *o = b + 240;
+    struct utsname u;
+    size_t n;
+    memset(b, 0, 300);
+    b[0] = 1; b[1] = 1; b[2] = 6;
+    b[4] = xid >> 24; b[5] = xid >> 16; b[6] = xid >> 8; b[7] = xid;
+    if (what == N_RENEW || what == N_REBIND) memcpy(b + 12, &l->addr, 4); else b[10] = 0x80;
+    memcpy(b + 28, mac, 6);
+    b[236] = 99; b[237] = 130; b[238] = 83; b[239] = 99;
+    *o++ = 53; *o++ = 1; *o++ = what == N_DISC ? 1 : 3;
+    *o++ = 61; *o++ = 7; *o++ = 1; memcpy(o, mac, 6); o += 6;
+    if (what == N_REQ || what == N_AGAIN) { *o++ = 50; *o++ = 4; memcpy(o, &l->addr, 4); o += 4; }
+    if (what == N_REQ) { *o++ = 54; *o++ = 4; memcpy(o, &l->server, 4); o += 4; }
+    *o++ = 55; *o++ = sizeof want; memcpy(o, want, sizeof want); o += sizeof want;
+    if (uname(&u) == 0 && (n = strcspn(u.nodename, ".")) > 0 && n < 20) { *o++ = 12; *o++ = n; memcpy(o, u.nodename, n); o += n; }
+    *o = 255;
+    return 300;
+}
+
+static int n_dhcpsend(int fd, const unsigned char *mac, unsigned xid, int what, const struct n_lease *l)
 {
     unsigned char f[14 + 20 + 8 + 300];
-    unsigned char *ip = f + 14, *udp = ip + 20, *b = udp + 8, *o = b + 240;
+    unsigned char *ip = f + 14, *udp = ip + 20;
     unsigned short ck;
     memset(f, 0, sizeof f);
     memset(f, 0xff, 6); memcpy(f + 6, mac, 6); f[12] = 0x08; f[13] = 0x00;
     ip[0] = 0x45; ip[2] = (20 + 8 + 300) >> 8; ip[3] = (20 + 8 + 300) & 0xff;
     ip[8] = 64; ip[9] = 17; memset(ip + 16, 0xff, 4);
+    if (what == N_REBIND) memcpy(ip + 12, &l->addr, 4);
     ck = n_cksum(ip, 20); ip[10] = ck >> 8; ip[11] = ck & 0xff;
     udp[0] = 0; udp[1] = 68; udp[2] = 0; udp[3] = 67; udp[4] = (8 + 300) >> 8; udp[5] = (8 + 300) & 0xff;
-    b[0] = 1; b[1] = 1; b[2] = 6;
-    b[4] = xid >> 24; b[5] = xid >> 16; b[6] = xid >> 8; b[7] = xid;
-    b[10] = 0x80;
-    memcpy(b + 28, mac, 6);
-    b[236] = 99; b[237] = 130; b[238] = 83; b[239] = 99;
-    *o++ = 53; *o++ = 1; *o++ = type;
-    *o++ = 61; *o++ = 7; *o++ = 1; memcpy(o, mac, 6); o += 6;
-    if (type == 3) {
-        *o++ = 50; *o++ = 4; memcpy(o, &l->addr, 4); o += 4;
-        *o++ = 54; *o++ = 4; memcpy(o, &l->server, 4); o += 4;
-    }
-    *o++ = 55; *o++ = 4; *o++ = 1; *o++ = 3; *o++ = 6; *o++ = 51;
-    *o = 255;
+    n_dhcpmake(udp + 8, mac, xid, what, l);
     return write(fd, f, sizeof f) == (ssize_t)sizeof f ? 0 : -1;
 }
 
+static unsigned n_get32(const unsigned char *p) { return (unsigned)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
 /* -1 unless a reply to xid */
-static int n_dhcpparse(const unsigned char *f, int n, unsigned xid, struct n_lease *l)
+static int n_dhcpparse(const unsigned char *f, int n, const unsigned char *mac, unsigned xid, struct n_lease *l)
 {
     const unsigned char *ip = f + 14, *b, *o, *e;
-    int hl, type = -1;
+    int hl, type = -1, i;
     if (n < 14 + 20 || f[12] != 0x08 || f[13] != 0x00) return -1;
     hl = (ip[0] & 15) * 4;
     b = ip + hl + 8;
     e = f + n;
-    if (b + 240 > e || b[0] != 2) return -1;
-    if (((unsigned)b[4] << 24 | b[5] << 16 | b[6] << 8 | b[7]) != xid) return -1;
+    if (hl < 20 || b + 240 > e || b[0] != 2 || n_get32(b + 4) != xid || memcmp(b + 28, mac, 6)) return -1;
     if (b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99) return -1;
     memset(l, 0, sizeof *l);
     memcpy(&l->addr, b + 16, 4);
@@ -1104,39 +1126,80 @@ static int n_dhcpparse(const unsigned char *f, int n, unsigned xid, struct n_lea
         else if (t == 1 && len == 4) memcpy(&l->mask, o, 4);
         else if (t == 3 && len >= 4) memcpy(&l->router, o, 4);
         else if (t == 54 && len == 4) memcpy(&l->server, o, 4);
-        else if (t == 51 && len == 4) l->secs = (unsigned)o[0] << 24 | o[1] << 16 | o[2] << 8 | o[3];
+        else if (t == 51 && len == 4) l->secs = n_get32(o);
+        else if (t == 58 && len == 4) l->t1 = n_get32(o);
+        else if (t == 59 && len == 4) l->t2 = n_get32(o);
         else if (t == 6) for (l->ndns = 0; l->ndns < 3 && l->ndns * 4 + 4 <= len; l->ndns++) memcpy(&l->dns[l->ndns], o + l->ndns * 4, 4);
+        else if (t == 15 && len < (int)sizeof l->domain) {
+            for (i = 0; i < len && (isalnum(o[i]) || o[i] == '-' || o[i] == '.'); i++) l->domain[i] = o[i];
+            l->domain[i] = 0;
+        }
         o += len;
     }
+    if ((type == 2 || type == 5) && !l->addr.s_addr) return -1;
+    if (!l->mask.s_addr) {
+        unsigned a = ntohl(l->addr.s_addr);
+        l->mask.s_addr = htonl(a < 0x80000000u ? 0xff000000u : a < 0xc0000000u ? 0xffff0000u : 0xffffff00u);
+    }
+    if (l->secs < 60) l->secs = l->secs ? 60 : 3600;
+    if (!l->t1 || l->t1 >= l->secs) l->t1 = l->secs / 2;
+    if (l->t2 <= l->t1 || l->t2 >= l->secs) l->t2 = l->secs - l->secs / 8;
     return type;
 }
 
 /* 3 tries: 2, 4, 8 s */
-static int n_dhcpask(int fd, unsigned blen, const unsigned char *mac, unsigned xid, int type, int want, struct n_lease *l)
+static int n_dhcpask(int fd, unsigned blen, const unsigned char *mac, unsigned xid, int what, int want, struct n_lease *l)
 {
     static char buf[65536];
     int try, off = 0, len = 0;
     if (blen > sizeof buf) blen = sizeof buf;
     for (try = 0; try < 3; try++) {
-        struct timespec t0, t1;
-        int ms = 2000 << try;
-        if (n_dhcpsend(fd, mac, xid, type, l) < 0) return -1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
+        long long end = n_ms() + (2000 << try);
+        if (n_dhcpsend(fd, mac, xid, what, l) < 0) return -1;
         for (;;) {
             unsigned char *fr;
             struct n_lease r;
-            int n, left, got;
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            left = ms - (int)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+            int n, left = end - n_ms(), got;
             if (left <= 0) break;
             if ((n = n_frame(fd, buf, blen, &off, &len, &fr, left)) < 0) return -1;
             if (!n) break;
-            got = n_dhcpparse(fr, n, xid, &r);
+            got = n_dhcpparse(fr, n, mac, xid, &r);
             if (got == want || got == 6) { if (got == want) *l = r; return got; }
         }
     }
     errno = ETIMEDOUT;
     return -1;
+}
+
+static void n_writedns(const struct n_lease *l)
+{
+    char b[512], old[512];
+    int n = 0, i, fd, r;
+    if (!access("/etc/net/resolv.conf", R_OK)) {      /* one's own servers, whatever the router says */
+        if ((fd = open("/etc/net/resolv.conf", O_RDONLY)) < 0) return;
+        n = read(fd, b, sizeof b - 1); close(fd);
+        if (n <= 0) return;
+        b[n] = 0;
+    } else {
+        if (!l->ndns) return;
+        if (*l->domain) n += snprintf(b + n, sizeof b - n, "search %s\n", l->domain);
+        for (i = 0; i < l->ndns; i++) n += snprintf(b + n, sizeof b - n, "nameserver %s\n", inet_ntoa(l->dns[i]));
+    }
+    if ((fd = open("/etc/resolv.conf", O_RDONLY)) >= 0) {
+        r = read(fd, old, sizeof old); close(fd);
+        if (r == n && !memcmp(old, b, n)) return;
+    }
+    if ((fd = open("/etc/resolv.conf.new", O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) { perr("/etc/resolv.conf"); return; }
+    r = write(fd, b, n);
+    fchmod(fd, 0644); close(fd);
+    if (r != n || rename("/etc/resolv.conf.new", "/etc/resolv.conf") < 0) { perr("/etc/resolv.conf"); unlink("/etc/resolv.conf.new"); }
+}
+
+static const char *n_cidr(struct in_addr a, struct in_addr m)
+{
+    static char b[24];
+    snprintf(b, sizeof b, "%s/%d", inet_ntoa(a), n_bits(ntohl(m.s_addr)));
+    return b;
 }
 
 static int n_dhcp(const char *ifname, int dry)
@@ -1145,31 +1208,25 @@ static int n_dhcp(const char *ifname, int dry)
     struct n_lease l;
     unsigned blen, xid;
     int fd, got, i;
-    char a[16], m[16];
-    FILE *f;
     if (n_mac(ifname, mac) < 0) { perr("%s", ifname); return 1; }
+    if (!dry && n_setflag(ifname, N_IFF_UP, 1)) return 1;
     if ((fd = n_bpf(ifname, 0x0800, 68, &blen)) < 0) { perr("bpf on %s", ifname); return 1; }
     getrandom(&xid, sizeof xid, 0);
     memset(&l, 0, sizeof l);
-    got = n_dhcpask(fd, blen, mac, xid, 1, 2, &l);
-    if (got == 2 && !dry) got = n_dhcpask(fd, blen, mac, xid, 3, 5, &l);
+    got = n_dhcpask(fd, blen, mac, xid, N_DISC, 2, &l);
+    if (got == 2 && !dry) got = n_dhcpask(fd, blen, mac, xid, N_REQ, 5, &l);
     close(fd);
     if (got < 0) { perr("%s: no dhcp server answered", ifname); return 1; }
     if (got == 6) { fprintf(stderr, "%s: %s: the dhcp server refused the address\n", prog, ifname); return 1; }
-    strcpy(a, inet_ntoa(l.addr)); strcpy(m, inet_ntoa(l.server));
-    printf("%s %s/%d router %s server %s lease %us", dry ? "offered" : ifname, a, n_bits(ntohl(l.mask.s_addr)),
-        inet_ntoa(l.router), m, l.secs);
+    printf("%s %s router ", dry ? "offered" : ifname, n_cidr(l.addr, l.mask));
+    printf("%s ", inet_ntoa(l.router));
+    printf("server %s lease %us", inet_ntoa(l.server), l.secs);
     for (i = 0; i < l.ndns; i++) printf(" dns %s", inet_ntoa(l.dns[i]));
     putchar('\n');
     if (dry) return finish_stdout();
-    snprintf(m, sizeof m, "/%d", n_bits(ntohl(l.mask.s_addr)));
-    strcat(a, m);
-    if (n_addr(ifname, a, 0)) return 1;
+    if (n_addr(ifname, n_cidr(l.addr, l.mask), 0)) return 1;
     if (l.router.s_addr && n_route(inet_ntoa(l.router))) return 1;
-    if (l.ndns && (f = fopen("/etc/resolv.conf", "w"))) {
-        for (i = 0; i < l.ndns; i++) fprintf(f, "nameserver %s\n", inet_ntoa(l.dns[i]));
-        fclose(f);
-    }
+    n_writedns(&l);
     return finish_stdout();
 }
 
@@ -1428,7 +1485,7 @@ struct n_key {
 #define N_SIOCIFCREATE2 N_IOWR('i', 124, struct n_ifreq)
 #define N_SIOCS80211 N_IOW('i', 234, struct n_80211req)
 #define N_SIOCG80211 N_IOWR('i', 235, struct n_80211req)
-enum { N_SSID = 1, N_ROAMING = 16, N_PRIVACY = 17, N_DROPUNENC = 18, N_WPAKEY = 19, N_MLME = 21, N_WPA = 26,
+enum { N_SSID = 1, N_AUTHMODE = 7, N_ROAMING = 16, N_PRIVACY = 17, N_DROPUNENC = 18, N_WPAKEY = 19, N_DELKEY = 20, N_MLME = 21, N_WPA = 26,
     N_SCANRESULTS = 76, N_APPIE = 95, N_SCANREQ = 103 };
 
 static int n_80211(const char *ifname, int set, int type, int val, void *data, int len)
@@ -1456,75 +1513,158 @@ static int n_wlan(const char *parent)
     return finish_stdout();
 }
 
-struct n_bss { unsigned char bssid[6], ssid[32], rsn[64]; int ssidlen, rsnlen, rssi, freq; };
+struct n_bss { unsigned char bssid[6], ssid[32], rsn[128]; int ssidlen, rsnlen, dbm, freq, wpa1, priv; };
 
-static int n_scanlist(const char *ifname, int ask, struct n_bss *bs, int max)
+/* ACTIVE ONCE; NOJOIN and FLUSH for the daemon, NOPICK, BGSCAN and CHECK beside it */
+static int n_scanask(const char *ifname, int own, int nssid, const struct n_bss *hid)
 {
-    static unsigned char buf[24576];
-    int n, i, cnt = 0;
-    if (ask) {
-        struct n_scanreq s;
-        memset(&s, 0, sizeof s);
-        s.flags = 0x2 | 0x10 | 0x40 | 0x10000 | 0x20000;
-        s.duration = 0x7fffffff;
-        if (n_80211(ifname, 1, N_SCANREQ, 0, &s, sizeof s) < 0 && errno != EINPROGRESS) return -1;
-        sleep(4);
+    struct n_scanreq s;
+    int i;
+    memset(&s, 0, sizeof s);
+    s.flags = 0x2 | 0x10 | (own ? 0x40 | 0x10000 : 0x1 | 0x8);
+    s.duration = 0x7fffffff;
+    for (i = 0; i < nssid && i < 3; i++) {
+        s.ssid[i].len = hid[i].ssidlen; memcpy(s.ssid[i].ssid, hid[i].ssid, hid[i].ssidlen);
+        s.nssid = i + 1;
     }
+    if (n_80211(ifname, 1, N_SCANREQ, 0, &s, sizeof s) < 0 && errno != EINPROGRESS) return -1;
+    return 0;
+}
+
+static int n_scanlist(const char *ifname, struct n_bss *bs, int max)
+{
+    static unsigned char buf[65000];
+    int n, i, cnt = 0;
     if ((n = n_80211(ifname, 0, N_SCANRESULTS, 0, buf, sizeof buf)) < 0) return -1;
     for (i = 0; i + 40 <= n && cnt < max; ) {
         unsigned char *e = buf + i, *ie, *end;
         int len = e[0] | e[1] << 8, ieoff = e[2] | e[3] << 8, ielen = e[4] | e[5] << 8;
         struct n_bss *b = &bs[cnt];
         if (len < 40 || i + len > n) break;
+        i += len;
         memset(b, 0, sizeof *b);
         memcpy(b->bssid, e + 16, 6);
         b->freq = e[6] | e[7] << 8;
-        b->rssi = (signed char)e[11];
-        b->ssidlen = e[38] > 32 ? 32 : e[38];
+        b->dbm = (signed char)e[10] + (signed char)e[11] / 2;
+        b->priv = !!(e[14] & 0x10);
+        b->ssidlen = e[38];
+        if (b->ssidlen > 32 || ieoff + e[38] + e[39] + ielen > len) continue;
         memcpy(b->ssid, e + ieoff, b->ssidlen);
-        for (ie = e + ieoff + e[38] + e[39], end = ie + ielen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1])
+        for (ie = e + ieoff + e[38] + e[39], end = ie + ielen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1]) {
             if (ie[0] == 48 && ie[1] + 2 <= (int)sizeof b->rsn) { b->rsnlen = ie[1] + 2; memcpy(b->rsn, ie, b->rsnlen); }
+            if (ie[0] == 0xdd && ie[1] >= 4 && !memcmp(ie + 2, "\0\x50\xf2\1", 4)) b->wpa1 = 1;
+        }
         cnt++;
-        i += len;
     }
     return cnt;
 }
 
-/* ccmp + psk only */
+/* the group cipher, 4 ccmp or 2 tkip, if ccmp and psk go; 0 if not */
 static int n_rsnok(const struct n_bss *b)
 {
-    const unsigned char *p = b->rsn, *e = p + b->rsnlen, ccmp[4] = { 0, 0x0f, 0xac, 4 }, psk[4] = { 0, 0x0f, 0xac, 2 };
-    int n, i, pw = 0, ak = 0;
-    if (b->rsnlen < 8 || p[2] != 1 || p[3] != 0 || memcmp(p + 4, ccmp, 4)) return 0;
+    const unsigned char *p = b->rsn, *e = p + b->rsnlen, oui[3] = { 0, 0x0f, 0xac };
+    int n, i, pw = 0, ak = 0, grp;
+    if (b->rsnlen < 8 || p[2] != 1 || p[3] != 0 || memcmp(p + 4, oui, 3)) return 0;
+    grp = p[7];
+    if (grp != 4 && grp != 2) return 0;
     p += 8;
     if (p + 2 > e) return 0;
     n = p[0] | p[1] << 8; p += 2;
-    for (i = 0; i < n && p + 4 <= e; i++, p += 4) pw |= !memcmp(p, ccmp, 4);
+    for (i = 0; i < n && p + 4 <= e; i++, p += 4) pw |= !memcmp(p, oui, 3) && p[3] == 4;
     if (p + 2 > e) return 0;
     n = p[0] | p[1] << 8; p += 2;
-    for (i = 0; i < n && p + 4 <= e; i++, p += 4) ak |= !memcmp(p, psk, 4);
-    return pw && ak;
+    for (i = 0; i < n && p + 4 <= e; i++, p += 4) ak |= !memcmp(p, oui, 3) && p[3] == 2;
+    if (p + 2 <= e && (p[0] & 0x40)) return 0;       /* mfp required */
+    return pw && ak ? grp : 0;
 }
+
+static const char *n_sec(const struct n_bss *b)
+{
+    int i;
+    if (n_rsnok(b)) return "wpa2";
+    if (!b->rsnlen && !b->wpa1 && !b->priv) return "open";
+    for (i = 0; i + 4 <= b->rsnlen; i++) if (!memcmp(b->rsn + i, "\0\x0f\xac\x08", 4)) return "wpa3";
+    return "other";
+}
+
+/* a routing message: the wireless event, -1 for anything else */
+static int n_event(const unsigned char *m, int n, int *type, char *ifname)
+{
+    if (n < 24 || (m[0] | m[1] << 8) > n || m[2] != 5) { *type = 0; return -1; }
+    *type = m[3];
+    if (m[3] != 0x12) return -1;
+    memcpy(ifname, m + 6, 16); ifname[15] = 0;
+    return m[22] | m[23] << 8;
+}
+
+static int n_cmpbss(const void *a, const void *b) { return ((const struct n_bss *)b)->dbm - ((const struct n_bss *)a)->dbm; }
 
 static int n_scan(const char *ifname)
 {
-    static struct n_bss bs[64];
-    int n, i;
-    if ((n = n_scanlist(ifname, 1, bs, 64)) < 0) { perr("scan on %s", ifname); return 1; }
-    for (i = 0; i < n; i++)
-        printf("%02x:%02x:%02x:%02x:%02x:%02x %4d %5d %-5s %.*s\n", bs[i].bssid[0], bs[i].bssid[1], bs[i].bssid[2],
-            bs[i].bssid[3], bs[i].bssid[4], bs[i].bssid[5], bs[i].rssi, bs[i].freq,
-            n_rsnok(&bs[i]) ? "wpa2" : bs[i].rsnlen ? "other" : "open", bs[i].ssidlen, bs[i].ssid);
+    static struct n_bss bs[128];
+    int n, i, j, rt = socket(N_PF_ROUTE, SOCK_RAW, 0);
+    long long end = n_ms() + 12000;
+    n_setflag(ifname, N_IFF_UP, 1);
+    if (n_scanask(ifname, 0, 0, NULL) < 0) { perr("scan on %s", ifname); return 1; }
+    while (rt >= 0 && (n = end - n_ms()) > 0) {
+        unsigned char m[2048];
+        struct pollfd p = { rt, POLLIN, 0 };
+        char nm[16];
+        int t;
+        if (poll(&p, 1, n) <= 0) break;
+        n = read(rt, m, sizeof m);
+        if (n_event(m, n, &t, nm) == 105 && !strcmp(nm, ifname)) break;
+    }
+    if (rt >= 0) close(rt);
+    if ((n = n_scanlist(ifname, bs, 128)) < 0) { perr("scan on %s", ifname); return 1; }
+    qsort(bs, n, sizeof *bs, n_cmpbss);
+    for (i = 0; i < n; i++) {
+        printf("%02x:%02x:%02x:%02x:%02x:%02x %4d %5d %-5s ", bs[i].bssid[0], bs[i].bssid[1], bs[i].bssid[2],
+            bs[i].bssid[3], bs[i].bssid[4], bs[i].bssid[5], bs[i].dbm, bs[i].freq, n_sec(&bs[i]));
+        for (j = 0; j < bs[i].ssidlen; j++) putchar(bs[i].ssid[j] < 32 || bs[i].ssid[j] == 127 ? '?' : bs[i].ssid[j]);
+        putchar('\n');
+    }
     return finish_stdout();
 }
 
-/* /etc/net/wifi/SSID, root only */
-static int n_pass(const char *ssid, char *pass, size_t max)
+/* ---- the networks one knows: /etc/net/wifi/SSID, the passphrase in it, empty for an open one ---- */
+#define N_WIFI "/etc/net/wifi"
+struct n_known { unsigned char ssid[32], pmk[32]; int ssidlen, open, havepmk, fails, bad; time_t saved; long long blocked; char file[104]; };
+
+static struct n_known n_nets[64];
+static int n_nnets;
+
+/* what a file name cannot have goes as %2F */
+static void n_ssidfile(const char *ssid, char *out)
 {
-    char path[128];
+    const unsigned char *s = (const unsigned char *)ssid;
+    int first = 1;
+    for (; *s; s++, first = 0)
+        if (*s < 32 || *s == '/' || *s == '%' || *s == 127 || (first && *s == '.')) out += sprintf(out, "%%%02X", *s);
+        else *out++ = *s;
+    *out = 0;
+}
+
+static int n_filessid(const char *f, unsigned char *ssid)
+{
+    int n = 0;
+    for (; *f; f++) {
+        if (n == 32) return -1;
+        if (*f == '%' && isxdigit((unsigned char)f[1]) && isxdigit((unsigned char)f[2])) {
+            char h[3] = { f[1], f[2], 0 };
+            n_hex(h, ssid + n++); f += 2;
+        } else ssid[n++] = *f;
+    }
+    return n;
+}
+
+/* the length of the pass phrase, 0 for an open network */
+static int n_pass(const char *file, char *pass, size_t max)
+{
+    char path[160];
     struct stat st;
     int fd, n;
-    snprintf(path, sizeof path, "/etc/net/wifi/%s", ssid);
+    snprintf(path, sizeof path, N_WIFI "/%s", file);
     if ((fd = open(path, O_RDONLY)) < 0) { perr("%s", path); return -1; }
     if (fstat(fd, &st) < 0 || st.st_uid != 0 || (st.st_mode & 077)) {
         fprintf(stderr, "%s: %s: must be root's, mode 600\n", prog, path);
@@ -1535,8 +1675,98 @@ static int n_pass(const char *ssid, char *pass, size_t max)
     if (n < 0) return -1;
     while (n && (pass[n - 1] == '\n' || pass[n - 1] == '\r')) n--;
     pass[n] = 0;
-    if (n < 8 || n > 63) { fprintf(stderr, "%s: %s: a passphrase is 8 to 63 characters\n", prog, path); memset(pass, 0, max); return -1; }
+    if (n && (n < 8 || n > 64 || (n == 64 && strspn(pass, "0123456789abcdefABCDEF") != 64))) {
+        fprintf(stderr, "%s: %s: a passphrase is 8 to 63 characters\n", prog, path); memset(pass, 0, max); return -1;
+    }
+    return n;
+}
+
+static int n_pmk(struct n_known *k)
+{
+    char pass[80];
+    int n;
+    if (k->havepmk || k->open) return 0;
+    if ((n = n_pass(k->file, pass, sizeof pass)) <= 0) return -1;
+    if (n == 64) n_hex(pass, k->pmk); else n_psk(pass, k->ssid, k->ssidlen, k->pmk);
+    memset(pass, 0, sizeof pass);
+    k->havepmk = 1;
     return 0;
+}
+
+/* read the directory again; what did not change keeps its key and its failures */
+static void n_loadnets(void)
+{
+    static struct n_known old[64];
+    int nold = n_nnets, i;
+    DIR *d = opendir(N_WIFI);
+    struct dirent *e;
+    memcpy(old, n_nets, sizeof old);
+    memset(n_nets, 0, sizeof n_nets);
+    n_nnets = 0;
+    while (d && (e = readdir(d)) && n_nnets < 64) {
+        struct n_known *k = &n_nets[n_nnets];
+        char path[160], pass[80];
+        struct stat st;
+        int n;
+        if (*e->d_name == '.' || strlen(e->d_name) >= sizeof k->file) continue;
+        snprintf(path, sizeof path, N_WIFI "/%s", e->d_name);
+        if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) continue;
+        strcpy(k->file, e->d_name);
+        if ((k->ssidlen = n_filessid(e->d_name, k->ssid)) <= 0 || (n = n_pass(e->d_name, pass, sizeof pass)) < 0) { memset(k, 0, sizeof *k); continue; }
+        memset(pass, 0, sizeof pass);
+        k->open = !n; k->saved = st.st_mtime;
+        for (i = 0; i < nold; i++) if (!strcmp(old[i].file, k->file) && old[i].saved == k->saved && old[i].open == k->open) *k = old[i];
+        n_nnets++;
+    }
+    if (d) closedir(d);
+    memset(old, 0, sizeof old);
+}
+
+static int n_poke(void);
+
+static int n_save(const char *ssid)
+{
+    char name[104], path[160], tmp[160], pass[80];
+    int n = 0, r, fd;
+    if (!*ssid || strlen(ssid) > 32) { fprintf(stderr, "%s: %s: a network's name is 1 to 32 bytes\n", prog, ssid); return 1; }
+    if (isatty(0)) fprintf(stderr, "passphrase of %s, empty if it has none: ", ssid);
+    while (n < (int)sizeof pass - 1 && (r = read(0, pass + n, 1)) == 1 && pass[n] != '\n') n++;
+    if (n && pass[n - 1] == '\r') n--;
+    pass[n] = 0;
+    if (n && (n < 8 || n > 64)) { fprintf(stderr, "%s: a passphrase is 8 to 63 characters\n", prog); return 1; }
+    n_ssidfile(ssid, name);
+    mkdir("/etc/net", 0755); mkdir(N_WIFI, 0700);
+    snprintf(path, sizeof path, N_WIFI "/%s", name);
+    snprintf(tmp, sizeof tmp, N_WIFI "/.%s.new", name);
+    unlink(tmp);
+    if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600)) < 0) { perr("%s", tmp); return 1; }
+    pass[n++] = '\n';
+    r = write(fd, pass, n) == n && fchmod(fd, 0600) == 0;
+    memset(pass, 0, sizeof pass);
+    close(fd);
+    if (!r || rename(tmp, path) < 0) { perr("%s", path); unlink(tmp); return 1; }
+    n_poke();
+    return 0;
+}
+
+static int n_forget(const char *ssid)
+{
+    char name[104], path[160];
+    if (strlen(ssid) > 32) return 1;
+    n_ssidfile(ssid, name);
+    snprintf(path, sizeof path, N_WIFI "/%s", name);
+    if (unlink(path) < 0) { perr("%s", ssid); return 1; }
+    n_poke();
+    return 0;
+}
+
+static int n_showknown(void)
+{
+    int i;
+    n_loadnets();
+    for (i = 0; i < n_nnets; i++) printf("%-4s %.*s\n", n_nets[i].open ? "open" : "wpa2", n_nets[i].ssidlen, n_nets[i].ssid);
+    memset(n_nets, 0, sizeof n_nets);
+    return finish_stdout();
 }
 
 #define N_KI_PAIRWISE 0x0008
@@ -1546,11 +1776,13 @@ static int n_pass(const char *ssid, char *pass, size_t max)
 #define N_KI_SECURE 0x0200
 #define N_KI_ENC 0x1000
 
+/* ptk is kck, kek, tk; next is the one a message 1 began and a good message 3 makes ptk */
 struct n_wpa {
     char ifname[16];
-    unsigned char mac[6], ap[6], pmk[32], kck[16], kek[16], tk[16], anonce[32], snonce[32], rsn[64], aprsn[64];
+    unsigned char mac[6], ap[6], pmk[32], ptk[48], next[48], anonce[32], snonce[32], gtk[32], rsn[64], aprsn[128];
     unsigned char replay[8];
-    int rsnlen, aprsnlen, havereplay, fd;
+    int rsnlen, aprsnlen, havereplay, havenext, installed, gtklen, gtkix, group, fd, m1;
+    int (*setkey)(struct n_wpa *, const unsigned char *, int, int, int, const unsigned char *);
     unsigned blen;
 };
 
@@ -1580,7 +1812,8 @@ static int n_eapolok(const unsigned char *kck, const unsigned char *body, int n)
     return !bad;
 }
 
-static int n_eapolsend(struct n_wpa *w, unsigned ki, const unsigned char *nonce, const unsigned char *data, int dlen)
+static int n_eapolsend(struct n_wpa *w, const unsigned char *kck, unsigned ki, const unsigned char *rc, const unsigned char *nonce,
+    const unsigned char *data, int dlen)
 {
     unsigned char f[14 + 4 + 95 + 64], *b = f + 14, *k = b + 4;
     int n = 4 + 95 + dlen;
@@ -1589,158 +1822,814 @@ static int n_eapolsend(struct n_wpa *w, unsigned ki, const unsigned char *nonce,
     memcpy(f, w->ap, 6); memcpy(f + 6, w->mac, 6); f[12] = 0x88; f[13] = 0x8e;
     b[0] = 1; b[1] = 3; b[2] = (n - 4) >> 8; b[3] = (n - 4) & 0xff;
     k[0] = 2; k[1] = ki >> 8; k[2] = ki & 0xff;
-    memcpy(k + 5, w->replay, 8);
+    memcpy(k + 5, rc, 8);
     if (nonce) memcpy(k + 13, nonce, 32);
     k[93] = dlen >> 8; k[94] = dlen & 0xff;
     if (dlen) memcpy(k + 95, data, dlen);
-    n_eapolmic(w->kck, b, n);
+    n_eapolmic(kck, b, n);
     return write(w->fd, f, 14 + n) == 14 + n ? 0 : -1;
 }
 
-static int n_setkey(struct n_wpa *w, const unsigned char *key, int ix, int group, const unsigned char *rsc)
+static int n_setkey(struct n_wpa *w, const unsigned char *key, int len, int ix, int group, const unsigned char *rsc)
 {
     struct n_key k;
     int i, r;
     memset(&k, 0, sizeof k);
-    k.type = 3;
+    k.type = len == 32 ? 1 : 3;
     k.keyix = group ? ix : 0xffff;
-    k.keylen = 16;
+    k.keylen = len;
     k.flags = group ? 0x2 | 0x4 : 0x1 | 0x2;
     if (group) memset(k.mac, 0xff, 6); else memcpy(k.mac, w->ap, 6);
     if (rsc) for (i = 0; i < 6; i++) k.rsc |= (uint64_t)rsc[i] << (8 * i);
-    memcpy(k.data, key, 16);
+    memcpy(k.data, key, len);
+    if (len == 32) { memcpy(k.data + 16, key + 24, 8); memcpy(k.data + 24, key + 16, 8); }   /* tkip: the ap's tx mic key is our rx */
     r = n_80211(w->ifname, 1, N_WPAKEY, 0, &k, sizeof k);
     memset(&k, 0, sizeof k);
     return r < 0 ? -1 : 0;
 }
 
-/* gtk kde: dd len 00 0f ac 01 */
+/* gtk kde: dd len 00 0f ac 01. -2 is an ap that is not what it said it was. a key that is in is not put in again */
 static int n_gtk(struct n_wpa *w, const unsigned char *kd, int n, const unsigned char *rsc, int needrsn)
 {
-    const unsigned char *p, *e = kd + n, oui[4] = { 0, 0x0f, 0xac, 1 };
-    int gotrsn = 0;
+    const unsigned char *p, *e = kd + n, oui[4] = { 0, 0x0f, 0xac, 1 }, *g = NULL;
+    int gotrsn = 0, ix = 0, want = w->group == 2 ? 32 : 16;
     for (p = kd; p + 2 <= e && p + 2 + p[1] <= e; p += 2 + p[1]) {
-        if (p[0] == 48) {
+        if (p[0] == 48 && !gotrsn) {
             if (p[1] + 2 != w->aprsnlen || n_ctcmp(p, w->aprsn, w->aprsnlen)) return -2;
             gotrsn = 1;
-        } else if (p[0] == 0xdd && p[1] >= 6 + 16 && !memcmp(p + 2, oui, 4)) {
-            if (needrsn && !gotrsn) return -2;
-            return n_setkey(w, p + 8, p[6] & 3, 1, rsc);
-        } else if (p[0] == 0xdd && p[1] == 0) break;
+        } else if (p[0] == 0xdd && p[1] == 6 + want && !memcmp(p + 2, oui, 4)) { g = p + 8; ix = p[6] & 3; }
+        else if (p[0] == 0xdd && p[1] == 0) break;
     }
-    return -1;
+    if (needrsn && !gotrsn) return -2;
+    if (!g) return -1;
+    if (w->gtklen == want && w->gtkix == ix && !n_ctcmp(w->gtk, g, want)) return 0;
+    if (w->setkey(w, g, want, ix, 1, rsc) < 0) return -1;
+    memcpy(w->gtk, g, want); w->gtklen = want; w->gtkix = ix;
+    return 0;
 }
 
-static int n_replaynew(struct n_wpa *w, const unsigned char *r)
+/* 0 nothing to say, 1 the keys are in, 2 message 2 went out, -1 broken */
+static int n_eapol(struct n_wpa *w, const unsigned char *f, int n)
 {
-    if (w->havereplay && memcmp(r, w->replay, 8) <= 0) return 0;
-    memcpy(w->replay, r, 8);
-    w->havereplay = 1;
-    return 1;
-}
-
-static int n_eapol(struct n_wpa *w, const unsigned char *f, int n, int *done)
-{
-    const unsigned char *b = f + 14, *k = b + 4;
+    const unsigned char *b = f + 14, *k = b + 4, *kck = w->ptk;
     unsigned ki, dlen;
-    unsigned char kd[256], ptk[48], data[76];
-    int blen, r;
+    unsigned char kd[512], data[76];
+    int blen, r, fresh = 0;
     if (n < 14 + 4 + 95 || memcmp(f + 6, w->ap, 6) || b[1] != 3 || k[0] != 2) return 0;
     blen = 4 + n_get16(b + 2);
-    if (blen > n - 14) return 0;
+    if (blen > n - 14 || blen < 4 + 95) return 0;
     ki = n_get16(k + 1);
     dlen = n_get16(k + 93);
     if ((ki & 7) != 2 || 95 + dlen > (unsigned)blen - 4) return 0;
     if ((ki & (N_KI_PAIRWISE | N_KI_ACK | N_KI_MIC)) == (N_KI_PAIRWISE | N_KI_ACK)) {
-        if (w->havereplay && memcmp(k + 5, w->replay, 8) < 0) return 0;
-        memcpy(w->replay, k + 5, 8); w->havereplay = 1;
-        memcpy(w->anonce, k + 13, 32);
-        getrandom(w->snonce, 32, 0);
-        {
-            unsigned char *m1 = memcmp(w->mac, w->ap, 6) < 0 ? w->mac : w->ap, *m2 = m1 == w->mac ? w->ap : w->mac;
-            unsigned char *n1 = memcmp(w->anonce, w->snonce, 32) < 0 ? w->anonce : w->snonce;
-            unsigned char *n2 = n1 == w->anonce ? w->snonce : w->anonce;
+        if (w->havereplay && memcmp(k + 5, w->replay, 8) <= 0) return 0;
+        w->m1++;
+        if (!w->havenext || memcmp(w->anonce, k + 13, 32)) {     /* the same one again gets the same answer */
+            unsigned char *m1 = memcmp(w->mac, w->ap, 6) < 0 ? w->mac : w->ap, *m2 = m1 == w->mac ? w->ap : w->mac, *n1, *n2;
+            memcpy(w->anonce, k + 13, 32);
+            getrandom(w->snonce, 32, 0);
+            n1 = memcmp(w->anonce, w->snonce, 32) < 0 ? w->anonce : w->snonce;
+            n2 = n1 == w->anonce ? w->snonce : w->anonce;
             memcpy(data, m1, 6); memcpy(data + 6, m2, 6); memcpy(data + 12, n1, 32); memcpy(data + 44, n2, 32);
+            n_prf(w->pmk, 32, "Pairwise key expansion", data, 76, w->next, 48);
+            w->havenext = 1;
         }
-        n_prf(w->pmk, 32, "Pairwise key expansion", data, 76, ptk, 48);
-        memcpy(w->kck, ptk, 16); memcpy(w->kek, ptk + 16, 16); memcpy(w->tk, ptk + 32, 16);
-        memset(ptk, 0, sizeof ptk);
-        return n_eapolsend(w, 2 | N_KI_PAIRWISE | N_KI_MIC, w->snonce, w->rsn, w->rsnlen) < 0 ? -1 : 0;
+        return n_eapolsend(w, w->next, 2 | N_KI_PAIRWISE | N_KI_MIC, k + 5, w->snonce, w->rsn, w->rsnlen) < 0 ? -1 : 2;
     }
-    if (!(ki & N_KI_MIC) || !n_eapolok(w->kck, (unsigned char *)b, blen)) return 0;
-    if (!n_replaynew(w, k + 5)) return 0;
-    if (dlen && (!(ki & N_KI_ENC) || dlen < 24 || dlen > sizeof kd + 8 || n_unwrap(w->kek, k + 95, dlen - 8, kd) < 0)) return 0;
+    if (!(ki & N_KI_MIC) || !(ki & N_KI_ACK)) return 0;
+    if (w->havenext && n_eapolok(w->next, b, blen)) { kck = w->next; fresh = 1; }
+    else if (!w->installed || !n_eapolok(w->ptk, b, blen)) return 0;
+    if (w->havereplay && memcmp(k + 5, w->replay, 8) <= 0) return 0;
+    if (!dlen || !(ki & N_KI_ENC) || dlen < 24 || dlen > sizeof kd || n_unwrap(kck + 16, k + 95, dlen - 8, kd) < 0) return 0;
     if (ki & N_KI_PAIRWISE) {
-        if (!(ki & N_KI_INSTALL) || memcmp(k + 13, w->anonce, 32)) return 0;
-        if (n_eapolsend(w, 2 | N_KI_PAIRWISE | N_KI_MIC | N_KI_SECURE, NULL, NULL, 0) < 0) return -1;
-        if (n_setkey(w, w->tk, 0, 0, NULL) < 0) return -1;
-        r = dlen ? n_gtk(w, kd, dlen - 8, k + 61, 1) : -1;
+        if (!(ki & N_KI_INSTALL) || memcmp(k + 13, w->anonce, 32)) { memset(kd, 0, sizeof kd); return 0; }
+        memcpy(w->replay, k + 5, 8); w->havereplay = 1;
+        if (n_eapolsend(w, kck, 2 | N_KI_PAIRWISE | N_KI_MIC | N_KI_SECURE, k + 5, NULL, NULL, 0) < 0) return -1;
+        if (fresh) {
+            if (w->setkey(w, w->next + 32, 16, 0, 0, NULL) < 0) return -1;
+            memcpy(w->ptk, w->next, 48); memset(w->next, 0, 48);
+            w->havenext = 0; w->installed = 1; w->gtklen = 0;
+        }
+        r = n_gtk(w, kd, dlen - 8, k + 61, 1);
         memset(kd, 0, sizeof kd);
-        if (r == -2) { errno = EPERM; return -1; }
-        *done = 1;
-        return 0;
+        if (r < 0) { errno = r == -2 ? EPERM : EIO; return -1; }
+        return 1;
     }
-    if (!dlen) return 0;
+    memcpy(w->replay, k + 5, 8); w->havereplay = 1;
     r = n_gtk(w, kd, dlen - 8, k + 61, 0);
     memset(kd, 0, sizeof kd);
     if (r < 0) return 0;
-    return n_eapolsend(w, 2 | N_KI_MIC | N_KI_SECURE, NULL, NULL, 0) < 0 ? -1 : 0;
+    return n_eapolsend(w, kck, 2 | N_KI_MIC | N_KI_SECURE, k + 5, NULL, NULL, 0) < 0 ? -1 : 0;
 }
 
-static int n_join(const char *ifname, const char *ssid)
-{
-    static struct n_bss bs[64];
-    static char buf[65536];
+/* ---- net run: every interface kept on the network, until it is told to stop ----
+ *
+ * a cable with a link asks for an address, a wlan is made on every card, joins the best network one knows and then asks.
+ * /etc/net/IF is what one wants instead: "address 10.0.0.2/24", "route 10.0.0.1", "dns 1.1.1.1", or "off" */
+
+enum { D_OFF, D_DISC, D_REQ, D_AGAIN, D_BOUND, D_RENEW, D_REBIND, D_FIXED };
+enum { W_IDLE, W_SCAN, W_ASSOC, W_KEYS, W_RUN };
+
+struct n_if {
+    char name[16], buf[2][32768];
+    unsigned char mac[6];
+    int wifi, link, seen, off, fixed, told;
+    int dfd, dst, try, have, len[2], at[2];
+    unsigned dblen, xid;
+    struct n_lease l, offer;
+    long long due, t1, t2, end, down;
     struct n_wpa w;
+    int wst, net, naps, tries;
+    long long wdue;
+    char why[80], last[104];
+};
+
+#define N_MAXIF 16
+static struct n_if *n_ifs[N_MAXIF];
+static int n_udp = -1, n_rtsock = -1;
+static char n_defroute[20], n_defif[16];
+static volatile int n_hup, n_term;
+#define N_PID "/var/run/net.pid"
+#define N_STATUS "/var/run/net.status"
+#define N_LEASES "/var/db/net"
+
+static void n_onsig(int s) { if (s == SIGHUP) n_hup = 1; else n_term = 1; }
+
+static void n_log(struct n_if *f, const char *fmt, ...)
+{
+    va_list ap;
+    printf("%s: ", f->name);
+    va_start(ap, fmt); vprintf(fmt, ap); va_end(ap);
+    putchar('\n');
+    fflush(stdout);
+}
+
+static int n_poke(void)
+{
+    char b[16];
+    int fd = open(N_PID, O_RDONLY), n, r = -1;
+    if (fd < 0) return -1;
+    if ((n = read(fd, b, sizeof b - 1)) > 0) {
+        b[n] = 0;
+        if (flock(fd, LOCK_EX | LOCK_NB) < 0 && (n = atoi(b)) > 1) r = kill(n, SIGHUP);      /* locked: it runs */
+    }
+    close(fd);
+    return r;
+}
+
+static void n_status(void)
+{
+    FILE *f = fopen(N_STATUS ".new", "w");
+    int i;
+    if (!f) return;
+    for (i = 0; i < N_MAXIF; i++) {
+        struct n_if *p = n_ifs[i];
+        if (!p) continue;
+        if (p->off) { fprintf(f, "%s off\n", p->name); continue; }
+        if (p->wifi) {
+            fprintf(f, "%s wifi %s", p->name, p->wst == W_RUN ? "joined" : p->wst == W_ASSOC || p->wst == W_KEYS ? "joining" : *p->why ? p->why :
+                n_nnets ? "looking" : "none");
+            if (p->wst >= W_ASSOC && p->net >= 0) fprintf(f, " %.*s", n_nets[p->net].ssidlen, n_nets[p->net].ssid);
+            fputc('\n', f);
+        }
+        fprintf(f, "%s link %s\n", p->name, p->link ? "up" : "down");
+        if (p->have) fprintf(f, "%s address %s%s\n", p->name, n_cidr(p->l.addr, p->l.mask), strcmp(p->name, n_defif) ? "" : " default");
+    }
+    fclose(f);
+    chmod(N_STATUS ".new", 0644);
+    rename(N_STATUS ".new", N_STATUS);
+}
+
+/* a cable before the air, else the one that is there */
+static void n_pickroute(void)
+{
+    struct n_if *best = NULL;
+    char gw[20];
+    int i;
+    for (i = 0; i < N_MAXIF; i++) {
+        struct n_if *p = n_ifs[i];
+        if (p && p->have && p->link && p->l.router.s_addr && (!best || (best->wifi && !p->wifi))) best = p;
+    }
+    if (best) {
+        strcpy(gw, inet_ntoa(best->l.router));
+        if (strcmp(gw, n_defroute) || strcmp(best->name, n_defif)) {
+            if (n_rt(2, NULL) < 0 && errno != ESRCH) perr("delete default route");
+            if (n_rt(1, gw) < 0) { perr("default route via %s", gw); *n_defroute = 0; }
+            else { strcpy(n_defroute, gw); strcpy(n_defif, best->name); }
+        }
+        n_writedns(&best->l);
+    } else if (*n_defroute) {
+        n_rt(2, NULL);
+        *n_defroute = *n_defif = 0;
+    }
+    n_status();
+}
+
+static void n_unaddr(struct n_if *f)
+{
+    if (!f->have) return;
+    f->have = 0;
+    if (!strcmp(n_defif, f->name)) { n_rt(2, NULL); *n_defroute = *n_defif = 0; }     /* before its network goes */
+    n_addr(f->name, inet_ntoa(f->l.addr), 1);
+}
+
+/* the last lease, so a restart asks for the same address and an old one does not stay behind */
+static int n_keep(struct n_if *f, int save)
+{
+    char p[64];
+    int fd, ok;
+    snprintf(p, sizeof p, N_LEASES "/%s.lease", f->name);
+    if (save) { mkdir("/var/db", 0755); mkdir(N_LEASES, 0755); }
+    if ((fd = open(p, save ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY, 0600)) < 0) return 0;
+    ok = (save ? write(fd, &f->l, sizeof f->l) : read(fd, &f->l, sizeof f->l)) == (ssize_t)sizeof f->l;
+    close(fd);
+    return ok;
+}
+
+static int n_hasaddr(const char *ifname, struct in_addr a)
+{
+    static char buf[16384];
+    struct n_ifconf c;
+    char *p, *e;
+    c.len = sizeof buf; c.buf = buf;
+    if (ioctl(n_sock(), N_SIOCGIFCONF, &c) < 0) return 0;
+    for (p = buf, e = buf + c.len; p < e; ) {
+        struct n_ifreq *r = (struct n_ifreq *)p;
+        p += 16 + (r->u.sa.sa_len > sizeof(struct sockaddr) ? r->u.sa.sa_len : sizeof(struct sockaddr));
+        if (!strcmp(r->name, ifname) && r->u.sa.sa_family == AF_INET && r->u.in.sin_addr.s_addr == a.s_addr) return 1;
+    }
+    return 0;
+}
+
+static void n_dstate(struct n_if *f, int st, int ms)
+{
+    if (f->dst != st) f->try = 0;
+    f->dst = st;
+    f->due = n_ms() + ms;
+}
+
+/* the link is there: the old address again, or any */
+static void n_dstart(struct n_if *f)
+{
+    f->down = 0;
+    if (f->fixed) {
+        if (!f->have) {
+            if (n_addr(f->name, n_cidr(f->l.addr, f->l.mask), 0)) return;
+            f->have = 1;
+            n_log(f, "%s", n_cidr(f->l.addr, f->l.mask));
+        }
+        f->dst = D_FIXED;
+        n_pickroute();
+        return;
+    }
+    if (f->dfd < 0) {
+        if ((f->dfd = n_bpf(f->name, 0x0800, 68, &f->dblen)) < 0) { perr("bpf on %s", f->name); f->due = n_ms() + 5000; return; }
+        if (f->dblen > sizeof f->buf[0]) { fprintf(stderr, "%s: bpf reads %u at once\n", f->name, f->dblen); close(f->dfd); f->dfd = -1; return; }
+        f->len[0] = f->at[0] = 0;
+    }
+    getrandom(&f->xid, sizeof f->xid, 0);
+    f->try = 0;
+    n_dstate(f, f->l.addr.s_addr ? D_AGAIN : D_DISC, 0);
+}
+
+static void n_dstop(struct n_if *f)
+{
+    if (f->dfd >= 0) close(f->dfd);
+    f->dfd = -1;
+    f->dst = D_OFF;
+}
+
+static void n_bound(struct n_if *f, const struct n_lease *l)
+{
+    long long now = n_ms();
+    int same = f->have && f->l.addr.s_addr == l->addr.s_addr && f->l.mask.s_addr == l->mask.s_addr;
+    int news = !same || f->l.router.s_addr != l->router.s_addr;
+    if (!same) {
+        n_unaddr(f);
+        if (f->l.addr.s_addr && f->l.addr.s_addr != l->addr.s_addr && n_hasaddr(f->name, f->l.addr)) n_addr(f->name, inet_ntoa(f->l.addr), 1);
+    }
+    f->l = *l;
+    if (!same && n_addr(f->name, n_cidr(l->addr, l->mask), 0)) { n_dstate(f, D_DISC, 5000); return; }
+    f->have = 1;
+    if (news) *n_defroute = 0;
+    n_dstate(f, D_BOUND, 0);
+    f->t1 = now + l->t1 * 1000LL; f->t2 = now + l->t2 * 1000LL; f->end = now + l->secs * 1000LL;
+    if (l->secs == 0xffffffffu) f->t1 = f->t2 = f->end = now + (1LL << 50);
+    f->due = f->t1;
+    n_keep(f, 1);
+    if (news) {
+        char r[20];
+        strcpy(r, inet_ntoa(l->router));
+        n_log(f, "%s by dhcp, router %s, for %us", n_cidr(l->addr, l->mask), r, l->secs);
+    }
+    n_pickroute();
+}
+
+static void n_renew(struct n_if *f)
+{
+    unsigned char b[300];
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_len = sizeof to; to.sin_family = AF_INET; to.sin_port = htons(67); to.sin_addr = f->l.server;
+    sendto(n_udp, b, n_dhcpmake(b, f->mac, f->xid, N_RENEW, &f->l), 0, (struct sockaddr *)&to, sizeof to);
+}
+
+static int n_backoff(int try) { return try < 5 ? 1000 << try : 30000; }
+
+static void n_dtimer(struct n_if *f)
+{
+    long long now = n_ms(), left;
+    if (f->down && now >= f->down) {        /* gone for good, not a hiccup */
+        f->down = 0;
+        n_unaddr(f); n_dstop(f); n_pickroute();
+        return;
+    }
+    if (f->dst == D_OFF && f->link && !f->off && now >= f->due) { n_dstart(f); return; }
+    if (f->dst == D_OFF || f->dst == D_FIXED || !f->link || now < f->due) return;
+    switch (f->dst) {
+    case D_AGAIN:
+        if (f->try == 3) { n_dstate(f, D_DISC, 0); break; }
+        n_dhcpsend(f->dfd, f->mac, f->xid, N_AGAIN, &f->l);
+        f->due = now + 1500; f->try++;
+        return;
+    case D_REQ:
+        if (f->try == 4) { n_dstate(f, D_DISC, 0); break; }
+        n_dhcpsend(f->dfd, f->mac, f->xid, N_REQ, &f->offer);
+        f->due = now + n_backoff(f->try++);
+        return;
+    case D_BOUND:
+        getrandom(&f->xid, sizeof f->xid, 0);
+        n_dstate(f, D_RENEW, 0);
+        /* fall through */
+    case D_RENEW:
+        if (now >= f->t2) { n_dstate(f, D_REBIND, 0); break; }
+        n_renew(f);
+        left = (f->t2 - now) / 2;
+        f->due = now + (left < 5000 ? 5000 : left);
+        if (f->due > f->t2) f->due = f->t2;
+        return;
+    case D_REBIND:
+        if (now >= f->end) {
+            n_log(f, "the lease of %s ran out", inet_ntoa(f->l.addr));
+            n_unaddr(f); n_pickroute();
+            n_dstate(f, D_DISC, 0);
+            break;
+        }
+        n_dhcpsend(f->dfd, f->mac, f->xid, N_REBIND, &f->l);
+        left = (f->end - now) / 2;
+        f->due = now + (left < 5000 ? 5000 : left);
+        if (f->due > f->end) f->due = f->end;
+        return;
+    }
+    if (f->dst == D_DISC) {
+        if (f->try == 5) n_log(f, "no dhcp server answers, still asking");
+        if (n_dhcpsend(f->dfd, f->mac, f->xid, N_DISC, &f->l) < 0 && errno == ENXIO) { n_dstop(f); return; }
+        f->due = n_ms() + n_backoff(f->try++);
+    }
+}
+
+static void n_dinput(struct n_if *f, const unsigned char *fr, int n)
+{
+    struct n_lease r;
+    int t = n_dhcpparse(fr, n, f->mac, f->xid, &r);
+    if (t == 2 && f->dst == D_DISC) { f->offer = r; n_dstate(f, D_REQ, 0); }
+    else if (t == 5 && (f->dst == D_REQ || f->dst == D_AGAIN || f->dst == D_RENEW || f->dst == D_REBIND)) {
+        const struct n_lease *w = f->dst == D_REQ ? &f->offer : &f->l;
+        if (!r.server.s_addr) r.server = w->server;
+        n_bound(f, &r);
+    } else if (t == 6 && f->dst != D_DISC && f->dst != D_BOUND) {
+        if (f->dst != D_REQ) {
+            n_unaddr(f);
+            if (f->l.addr.s_addr && n_hasaddr(f->name, f->l.addr)) n_addr(f->name, inet_ntoa(f->l.addr), 1);    /* of the run before */
+            memset(&f->l, 0, sizeof f->l);
+            n_pickroute();
+        }
+        getrandom(&f->xid, sizeof f->xid, 0);
+        n_dstate(f, D_DISC, 1000);
+    }
+}
+
+/* ---- the air ---- */
+
+static void n_wstate(struct n_if *f, int st, int ms) { f->wst = st; f->wdue = n_ms() + ms; }
+
+static void n_linkis(struct n_if *f, int up)
+{
+    if (f->link == up) return;
+    f->link = up;
+    if (up) {
+        if (f->dst == D_OFF || f->wifi || f->dst != D_FIXED) n_dstart(f);
+        else f->down = 0;
+    } else f->down = n_ms() + 4000;
+    n_status();
+}
+
+static void n_wdrop(struct n_if *f)
+{
     struct n_mlme m;
-    struct n_bss *best = NULL;
-    char pass[64];
-    size_t sl = strlen(ssid);
-    int n, i, off = 0, len = 0, done = 0;
+    if (f->w.fd >= 0) close(f->w.fd);
+    memset(&f->w, 0, sizeof f->w);
+    f->w.fd = -1;
+    memset(&m, 0, sizeof m);
+    m.op = 2; m.reason = 3;
+    n_80211(f->name, 1, N_MLME, 0, &m, sizeof m);
+    n_linkis(f, 0);
+}
+
+static void n_wscan(struct n_if *f, int ms)
+{
+    if (ms) { n_wstate(f, W_IDLE, ms); return; }
+    if (!n_nnets) { n_wstate(f, W_IDLE, 3600000); n_status(); return; }
+    {
+        static struct n_bss h[3];
+        int i, n = n_nnets < 3 ? n_nnets : 3;
+        n_setflag(f->name, N_IFF_UP, 1);
+        n_80211(f->name, 1, N_ROAMING, 2, NULL, 0);
+        n_80211(f->name, 1, N_WPA, 3, NULL, 0);
+        for (i = 0; i < n; i++) {           /* by name, for the hidden ones, three at a time */
+            struct n_known *k = &n_nets[(f->tries * 3 + i) % n_nnets];
+            memcpy(h[i].ssid, k->ssid, 32); h[i].ssidlen = k->ssidlen;
+        }
+        if (n_scanask(f->name, 1, n, h) < 0) { n_wstate(f, W_IDLE, 5000); return; }
+    }
+    n_wstate(f, W_SCAN, 15000);
+}
+
+static int n_wgo(struct n_if *f, struct n_known *k, const struct n_bss *b)
+{
     unsigned char rsn[] = { 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
-    if (sl > 32) { fprintf(stderr, "%s: %s: an ssid is at most 32 bytes\n", prog, ssid); return 1; }
-    memset(&w, 0, sizeof w);
-    if (n_pass(ssid, pass, sizeof pass) < 0) return 1;
-    n_psk(pass, (const unsigned char *)ssid, sl, w.pmk);
-    memset(pass, 0, sizeof pass);
-    n_name(w.ifname, ifname);
-    if (n_mac(ifname, w.mac) < 0) { perr("%s", ifname); goto fail; }
-    n_setflag(ifname, N_IFF_UP, 1);
-    n_80211(ifname, 1, N_ROAMING, 2, NULL, 0);
-    if ((n = n_scanlist(ifname, 1, bs, 64)) < 0) { perr("scan on %s", ifname); goto fail; }
-    for (i = 0; i < n; i++)
-        if (bs[i].ssidlen == (int)sl && !memcmp(bs[i].ssid, ssid, sl) && n_rsnok(&bs[i]) && (!best || bs[i].rssi > best->rssi))
-            best = &bs[i];
-    if (!best) { fprintf(stderr, "%s: %s: no wpa2 network called %s\n", prog, ifname, ssid); goto fail; }
-    memcpy(w.ap, best->bssid, 6);
-    memcpy(w.aprsn, best->rsn, best->rsnlen); w.aprsnlen = best->rsnlen;
-    memcpy(w.rsn, rsn, sizeof rsn); w.rsnlen = sizeof rsn;
-    if ((w.fd = n_bpf(ifname, 0x888e, 0, &w.blen)) < 0) { perr("bpf on %s", ifname); goto fail; }
-    if (w.blen > sizeof buf) w.blen = sizeof buf;
-    if (n_80211(ifname, 1, N_WPA, 2, NULL, 0) < 0 || n_80211(ifname, 1, N_PRIVACY, 1, NULL, 0) < 0 ||
-        n_80211(ifname, 1, N_DROPUNENC, 1, NULL, 0) < 0 || n_80211(ifname, 1, N_APPIE, 208, rsn, sizeof rsn) < 0) {
-        perr("wpa on %s", ifname); goto fail;
+    struct n_mlme m;
+    struct { unsigned char ix, mac[6]; } dk;
+    int i, wpa = !k->open;
+    memset(&f->w, 0, sizeof f->w);
+    f->w.fd = -1;
+    n_name(f->w.ifname, f->name);
+    memcpy(f->w.mac, f->mac, 6); memcpy(f->w.ap, b->bssid, 6);
+    f->w.setkey = n_setkey;
+    for (i = 0; i < 4; i++) { memset(&dk, 0xff, sizeof dk); dk.ix = i; n_80211(f->name, 1, N_DELKEY, 0, &dk, sizeof dk); }
+    if (wpa) {
+        if (n_pmk(k) < 0) return -1;
+        memcpy(f->w.pmk, k->pmk, 32);
+        memcpy(f->w.aprsn, b->rsn, b->rsnlen); f->w.aprsnlen = b->rsnlen;
+        rsn[7] = f->w.group = n_rsnok(b);
+        memcpy(f->w.rsn, rsn, sizeof rsn); f->w.rsnlen = sizeof rsn;
+        if ((f->w.fd = n_bpf(f->name, 0x888e, 0, &f->w.blen)) < 0 || f->w.blen > sizeof f->buf[1]) { perr("bpf on %s", f->name); return -1; }
+        f->len[1] = f->at[1] = 0;
+    }
+    /* the mode first: it takes the wpa flags away */
+    if (n_80211(f->name, 1, N_DROPUNENC, wpa, NULL, 0) < 0 || n_80211(f->name, 1, N_AUTHMODE, 1, NULL, 0) < 0 ||
+        n_80211(f->name, 1, N_APPIE, 208, wpa ? rsn : NULL, wpa ? (int)sizeof rsn : 0) < 0 ||
+        n_80211(f->name, 1, N_PRIVACY, wpa, NULL, 0) < 0 || n_80211(f->name, 1, N_WPA, wpa ? 2 : 0, NULL, 0) < 0) {
+        perr("wpa on %s", f->name); return -1;
     }
     memset(&m, 0, sizeof m);
-    m.op = 1; m.ssidlen = sl; memcpy(m.ssid, ssid, sl); memcpy(m.mac, w.ap, 6);
-    if (n_80211(ifname, 1, N_MLME, 0, &m, sizeof m) < 0) { perr("associate with %s", ssid); goto fail; }
-    while (!done) {
-        unsigned char *fr;
-        if ((n = n_frame(w.fd, buf, w.blen, &off, &len, &fr, 10000)) < 0) { perr("%s", ifname); goto fail; }
-        if (!n) { fprintf(stderr, "%s: %s: no handshake from %s; wrong passphrase?\n", prog, ifname, ssid); goto fail; }
-        if (n_eapol(&w, fr, n, &done) < 0) { perr("handshake with %s", ssid); goto fail; }
+    m.op = 1; m.ssidlen = k->ssidlen; memcpy(m.ssid, k->ssid, k->ssidlen); memcpy(m.mac, b->bssid, 6);
+    if (n_80211(f->name, 1, N_MLME, 0, &m, sizeof m) < 0) { perr("%s: associate with %.*s", f->name, k->ssidlen, k->ssid); return -1; }
+    f->net = k - n_nets;
+    n_wstate(f, W_ASSOC, 8000);
+    n_status();
+    return 0;
+}
+
+/* the strongest of what one knows; the one saved last goes first, one that failed waits */
+static void n_wpick(struct n_if *f)
+{
+    static struct n_bss bs[128];
+    int n = n_scanlist(f->name, bs, 128), i, j, bi = -1, bj = -1, best = -1000;
+    long long now = n_ms(), wait = 0;
+    time_t last = 0;
+    for (j = 0; j < n_nnets; j++) if (n_nets[j].saved > last) last = n_nets[j].saved;
+    for (i = 0; i < n; i++) for (j = 0; j < n_nnets; j++) {
+        struct n_known *k = &n_nets[j];
+        int s = bs[i].dbm;
+        if (bs[i].ssidlen != k->ssidlen || memcmp(bs[i].ssid, k->ssid, k->ssidlen)) continue;
+        if (strcmp(n_sec(&bs[i]), k->open ? "open" : "wpa2")) continue;
+        if (k->blocked > now) { if (!wait || k->blocked < wait) wait = k->blocked; continue; }
+        if (k->saved == last) s += 25;
+        if (bs[i].freq > 4000 && bs[i].dbm > -68) s += 12;
+        if (s > best) { best = s; bi = i; bj = j; }
     }
-    printf("%s: joined %s (%02x:%02x:%02x:%02x:%02x:%02x)\n", ifname, ssid, w.ap[0], w.ap[1], w.ap[2], w.ap[3], w.ap[4], w.ap[5]);
-    fflush(stdout);
-    for (;;) {
-        unsigned char *fr;
-        if ((n = n_frame(w.fd, buf, w.blen, &off, &len, &fr, -1)) < 0) break;
-        if (n > 0 && n_eapol(&w, fr, n, &done) < 0) break;
+    if (bi >= 0) {
+        f->tries = 0;
+        if (n_wgo(f, &n_nets[bj], &bs[bi]) == 0) return;
+        n_nets[bj].blocked = now + 10000;
+        n_wdrop(f);
+        n_wscan(f, 1000);
+        return;
     }
-    perr("%s", ifname);
-fail:
-    memset(&w, 0, sizeof w);
+    f->tries++;
+    if (!wait) *f->why = 0;
+    n_status();
+    n_wscan(f, wait ? (int)(wait - now) + 100 : f->tries < 4 ? 2000 : f->tries < 12 ? 10000 : 30000);
+}
+
+static void n_wlost(struct n_if *f, const char *why)
+{
+    struct n_known *k = f->net >= 0 && f->net < n_nnets ? &n_nets[f->net] : NULL;
+    int was = f->wst, badkey = was == W_KEYS && !f->w.installed && f->w.m1;
+    n_wdrop(f);
+    if (was == W_RUN) { n_log(f, "lost the network%s%s", *why ? ", " : "", why); n_wscan(f, 0); return; }
+    if (k) {
+        k->fails++;
+        if (badkey) k->bad++;
+        if (k->bad >= 2) for (int i = 0; i < N_MAXIF; i++) if (n_ifs[i]) snprintf(n_ifs[i]->why, sizeof f->why, "refused %.*s", k->ssidlen, k->ssid);
+        n_log(f, "%.*s: %s", k->ssidlen, k->ssid, badkey ? "it did not take the passphrase" : *why ? why : "no answer");
+        if (k->fails >= 2) k->blocked = n_ms() + (k->fails < 6 ? 5000 << (k->fails - 2) : 120000);
+    }
+    n_status();
+    n_wscan(f, 500);
+}
+
+static void n_wjoined(struct n_if *f)
+{
+    struct n_known *k = &n_nets[f->net];
+    int first = f->wst != W_RUN;
+    f->wst = W_RUN;
+    f->wdue = 1LL << 60;
+    if (!first) return;
+    k->fails = k->bad = 0; k->blocked = 0; *f->why = 0;
+    n_log(f, "joined %.*s (%02x:%02x:%02x:%02x:%02x:%02x)", k->ssidlen, k->ssid, f->w.ap[0], f->w.ap[1], f->w.ap[2], f->w.ap[3], f->w.ap[4], f->w.ap[5]);
+    if (strcmp(f->last, k->file)) {         /* another network, another address */
+        if (*f->last) { n_unaddr(f); memset(&f->l, 0, sizeof f->l); f->down = 0; f->dst = D_OFF; }
+        strcpy(f->last, k->file);
+    }
+    n_linkis(f, 1);
+}
+
+static void n_wevent(struct n_if *f, int ev)
+{
+    switch (ev) {
+    case 105: if (f->wst == W_SCAN) n_wpick(f); break;
+    case 100: case 101:
+        if (f->wst != W_ASSOC) break;
+        if (n_nets[f->net].open) n_wjoined(f); else n_wstate(f, W_KEYS, 8000);
+        break;
+    case 102: case 113:
+        if (f->wst >= W_KEYS) n_wlost(f, "it let us go");
+        break;
+    }
+}
+
+static void n_wtimer(struct n_if *f)
+{
+    if (n_ms() < f->wdue) return;
+    switch (f->wst) {
+    case W_IDLE: n_wscan(f, 0); break;
+    case W_SCAN: n_wpick(f); break;
+    case W_ASSOC: case W_KEYS: n_wlost(f, ""); break;
+    }
+}
+
+static void n_winput(struct n_if *f, const unsigned char *fr, int n)
+{
+    int r;
+    if (f->wst == W_ASSOC) n_wstate(f, W_KEYS, 8000);        /* the frame can be here before the event */
+    if (f->wst < W_KEYS) return;
+    if ((r = n_eapol(&f->w, fr, n)) < 0) n_wlost(f, strerror(errno));
+    else if (r == 1) n_wjoined(f);
+}
+
+/* ---- the interfaces ---- */
+
+struct n_media { char name[16]; int cur, mask, status, active, count, *list; };
+
+static int n_haslink(const char *ifname)
+{
+    struct n_media m;
+    memset(&m, 0, sizeof m);
+    n_name(m.name, ifname);
+    if (ioctl(n_sock(), N_IOWR('i', 139, struct n_media), &m) < 0 && ioctl(n_sock(), N_IOWR('i', 56, struct n_media), &m) < 0) return 1;
+    return !(m.status & 1) || (m.status & 2);
+}
+
+static int n_sysctl(const char *name, char *b, size_t max)
+{
+    size_t n = max - 1;
+    if (sys6(SYS___sysctlbyname, (long)name, strlen(name), (long)b, (long)&n, 0, 0) < 0) return -1;
+    b[n] = 0;
+    return 0;
+}
+
+/* a wlan on every card that has none */
+static void n_mkwlans(void)
+{
+    char dev[256], par[16][32], k[40], *p;
+    int i, n = 0;
+    if (n_sysctl("net.wlan.devices", dev, sizeof dev) < 0) return;
+    for (i = 0; i < 16; i++) { snprintf(k, sizeof k, "net.wlan.%d.%%parent", i); if (n_sysctl(k, par[n], sizeof par[n]) == 0) n++; }
+    for (p = strtok(dev, " "); p; p = strtok(NULL, " ")) {
+        struct n_ifreq r;
+        struct n_clone c;
+        for (i = 0; i < n && strcmp(par[i], p); i++) ;
+        if (i < n) continue;
+        memset(&c, 0, sizeof c); n_name(c.parent, p); c.opmode = 1;
+        memset(&r, 0, sizeof r); n_name(r.name, "wlan"); r.u.data = &c;
+        if (ioctl(n_sock(), N_SIOCIFCREATE2, &r) < 0) perr("wlan on %s", p);
+    }
+}
+
+/* /etc/net/IF */
+static void n_conf(struct n_if *f)
+{
+    char p[64], line[128], a[64], b[64];
+    FILE *c;
+    int was = f->fixed, off = 0;
+    struct n_lease l;
+    memset(&l, 0, sizeof l);
+    snprintf(p, sizeof p, "/etc/net/%s", f->name);
+    f->fixed = 0;
+    if ((c = fopen(p, "r"))) {
+        while (fgets(line, sizeof line, c)) {
+            line[strcspn(line, "#")] = 0;
+            *b = 0;
+            if (sscanf(line, "%63s %63s", a, b) < 1) continue;
+            if (!strcmp(a, "off")) off = 1;
+            else if (!strcmp(a, "address") && n_prefix(b, &l.addr, &l.mask) == 0) f->fixed = 1;
+            else if (!strcmp(a, "route") && inet_aton(b, &l.router)) ;
+            else if (!strcmp(a, "dns") && l.ndns < 3 && inet_aton(b, &l.dns[l.ndns])) l.ndns++;
+            else fprintf(stderr, "%s: %s: what is '%s %s'\n", prog, p, a, b);
+        }
+        fclose(c);
+    }
+    if (f->fixed ? !was || memcmp(&f->l, &l, sizeof l) : was) {
+        n_unaddr(f); n_dstop(f);
+        f->l = l;
+        f->due = 0;
+    }
+    if (off && !f->off) { n_unaddr(f); n_dstop(f); f->link = 0; f->down = 0; if (f->wifi) { n_wdrop(f); n_wstate(f, W_IDLE, 0); f->wdue = 1LL << 60; } }
+    if (!off && f->off) { f->due = 0; if (f->wifi) n_wscan(f, 100); }
+    f->off = off;
+}
+
+static int n_ours(const char *n)
+{
+    static const char *const no[] = { "lo", "bridge", "tap", "tun", "vm-", "epair", "vlan", "lagg", "gif", "gre", "stf", "wg", "pflog", "pfsync", "enc", "ipfw", "usbus", "vxlan", "edsc", "disc", "ovpn" };
+    unsigned i;
+    for (i = 0; i < sizeof no / sizeof *no; i++) if (!strncmp(n, no[i], strlen(no[i]))) return 0;
     return 1;
+}
+
+static void n_look(void)
+{
+    static char buf[32768];
+    struct n_ifconf c;
+    char *p, *e;
+    static int cut;
+    int i, gone = 0, on = 0;
+    size_t z = sizeof on;
+    sys6(SYS___sysctlbyname, (long)"kern.chamesle.faraday", 21, (long)&on, (long)&z, 0, 0);
+    if (cut && !on) for (i = 0; i < N_MAXIF; i++) if (n_ifs[i] && !n_ifs[i]->off) n_setflag(n_ifs[i]->name, N_IFF_UP, 1);    /* faraday put them down */
+    if ((cut = on)) { for (i = 0; i < N_MAXIF; i++) if (n_ifs[i]) n_linkis(n_ifs[i], 0); return; }
+    n_mkwlans();
+    c.len = sizeof buf; c.buf = buf;
+    if (ioctl(n_sock(), N_SIOCGIFCONF, &c) < 0) return;
+    for (i = 0; i < N_MAXIF; i++) if (n_ifs[i]) n_ifs[i]->seen = 0;
+    for (p = buf, e = buf + c.len; p < e; ) {
+        struct n_ifreq *r = (struct n_ifreq *)p;
+        struct n_sdl *d = (struct n_sdl *)&r->u.sa;
+        struct n_if *f = NULL;
+        int slot = -1;
+        p += 16 + (r->u.sa.sa_len > sizeof(struct sockaddr) ? r->u.sa.sa_len : sizeof(struct sockaddr));
+        if (r->u.sa.sa_family != N_AF_LINK || d->alen != 6 || !n_ours(r->name)) continue;
+        for (i = 0; i < N_MAXIF && !f; i++) if (n_ifs[i] && !strcmp(n_ifs[i]->name, r->name)) f = n_ifs[i]; else if (!n_ifs[i] && slot < 0) slot = i;
+        if (!f) {
+            if (slot < 0 || !(f = calloc(1, sizeof *f))) continue;
+            n_ifs[slot] = f;
+            strcpy(f->name, r->name);
+            f->dfd = f->w.fd = f->net = -1;
+            f->wifi = !strncmp(f->name, "wlan", 4);
+            if (!n_keep(f, 0)) memset(&f->l, 0, sizeof f->l);
+            memcpy(f->mac, d->data + d->nlen, 6);
+            n_conf(f);
+            if (!f->off) n_setflag(f->name, N_IFF_UP, 1);
+            if (f->wifi) f->off ? n_wstate(f, W_IDLE, 3600000) : n_wscan(f, 0);
+        }
+        memcpy(f->mac, d->data + d->nlen, 6);
+        f->seen = 1;
+        if (!f->wifi && !f->off) {
+            int fl;
+            if (n_flags(f->name, &fl) == 0 && !(fl & N_IFF_UP)) n_linkis(f, 0);     /* somebody put it down */
+            else n_linkis(f, n_haslink(f->name));
+        }
+    }
+    for (i = 0; i < N_MAXIF; i++) {
+        struct n_if *f = n_ifs[i];
+        if (!f) continue;
+        if (!f->seen) {
+            if (f->dfd >= 0) close(f->dfd);
+            if (f->w.fd >= 0) close(f->w.fd);
+            if (!strcmp(n_defif, f->name)) *n_defroute = *n_defif = 0;
+            free(f); n_ifs[i] = NULL; gone = 1;
+        } else if (f->wifi && f->wst == W_RUN && !n_haslink(f->name)) n_wlost(f, "");
+    }
+    if (gone) n_pickroute();
+}
+
+static int n_run(void)
+{
+    struct sockaddr_in any;
+    struct sigaction sa;
+    char b[16];
+    int lock, one = 1, i, j, k;
+    long long look = 0, began = n_ms(), wall, mono;
+    if (geteuid()) { fprintf(stderr, "%s: run: needs root\n", prog); return 1; }
+    if ((lock = open(N_PID, O_RDWR | O_CREAT | O_CLOEXEC, 0644)) < 0) { perr(N_PID); return 1; }
+    if (flock(lock, LOCK_EX | LOCK_NB) < 0) { fprintf(stderr, "%s: it runs already\n", prog); return 1; }
+    ftruncate(lock, 0);
+    i = snprintf(b, sizeof b, "%d\n", (int)getpid());
+    write(lock, b, i);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = n_onsig;
+    sigaction(SIGHUP, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
+    if ((n_rtsock = socket(N_PF_ROUTE, SOCK_RAW, 0)) < 0 || (n_udp = socket(AF_INET, SOCK_DGRAM, 0)) < 0) { perr("socket"); return 1; }
+    fcntl(n_rtsock, F_SETFL, O_NONBLOCK); fcntl(n_udp, F_SETFL, O_NONBLOCK);
+    setsockopt(n_udp, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    memset(&any, 0, sizeof any);
+    any.sin_len = sizeof any; any.sin_family = AF_INET; any.sin_port = htons(68);
+    if (bind(n_udp, (struct sockaddr *)&any, sizeof any) < 0) { perr("port 68"); return 1; }
+    n_loadnets();
+    wall = time(NULL); mono = n_ms();
+    while (!n_term) {
+        struct pollfd p[2 + 2 * N_MAXIF];
+        struct { struct n_if *f; int air; } who[2 + 2 * N_MAXIF];
+        long long now, next;
+        int n = 2;
+        if (n_hup) {
+            n_hup = 0;
+            n_loadnets();
+            for (i = 0; i < N_MAXIF; i++) if (n_ifs[i]) {
+                struct n_if *f = n_ifs[i];
+                n_conf(f);
+                *f->why = 0;
+                if (f->wifi && !f->off) {           /* one may have chosen another */
+                    if (f->wst >= W_ASSOC) n_wdrop(f);
+                    f->net = -1; f->tries = 0;
+                    n_wscan(f, 0);
+                }
+            }
+            for (i = 0; i < n_nnets; i++) { n_nets[i].fails = n_nets[i].bad = 0; n_nets[i].blocked = 0; }
+            look = 0;
+            n_pickroute();
+        }
+        now = n_ms();
+        if ((k = (time(NULL) - wall) - (now - mono) / 1000) > 20 || k < -20) {        /* it slept, or the clock was set */
+            for (i = 0; i < N_MAXIF; i++) if (n_ifs[i] && n_ifs[i]->link && n_ifs[i]->dst != D_OFF && n_ifs[i]->dst != D_FIXED) n_dstart(n_ifs[i]);
+            look = 0;
+        }
+        wall = time(NULL); mono = now;
+        if (now >= look) { n_look(); look = n_ms() + (now - began < 60000 ? 2000 : 10000); }
+        for (i = 0; i < N_MAXIF; i++) if (n_ifs[i] && !n_ifs[i]->off) { if (n_ifs[i]->wifi) n_wtimer(n_ifs[i]); n_dtimer(n_ifs[i]); }
+        next = look;
+        p[0].fd = n_rtsock; p[1].fd = n_udp;
+        p[0].events = p[1].events = POLLIN;
+        for (i = 0; i < N_MAXIF; i++) {
+            struct n_if *f = n_ifs[i];
+            if (!f || f->off) continue;
+            if (f->dfd >= 0) { p[n].fd = f->dfd; p[n].events = POLLIN; who[n].f = f; who[n++].air = 0; }
+            if (f->w.fd >= 0) { p[n].fd = f->w.fd; p[n].events = POLLIN; who[n].f = f; who[n++].air = 1; }
+            if (f->wifi && f->wdue < next) next = f->wdue;
+            if (f->down && f->down < next) next = f->down;
+            if (f->dst != D_FIXED && f->link && f->due < next) next = f->due;
+        }
+        next -= n_ms();
+        if (poll(p, n, next < 0 ? 0 : next > 60000 ? 60000 : (int)next) <= 0) continue;
+        if (p[1].revents) while (recv(n_udp, b, sizeof b, 0) >= 0) ;
+        if (p[0].revents) {
+            static unsigned char m[8192];
+            while ((k = read(n_rtsock, m, sizeof m)) > 0) {
+                char nm[16];
+                int t, ev = n_event(m, k, &t, nm);
+                if (ev >= 0) { for (i = 0; i < N_MAXIF; i++) if (n_ifs[i] && !n_ifs[i]->off && !strcmp(n_ifs[i]->name, nm)) n_wevent(n_ifs[i], ev); }
+                else if (t == 0xe || t == 0x11) look = 0;
+            }
+        }
+        for (j = 2; j < n; j++) {
+            struct n_if *f = who[j].f;
+            int a = who[j].air, fd = p[j].fd;
+            if (!p[j].revents || (a ? f->w.fd : f->dfd) != fd) continue;
+            do {
+                unsigned char *fr;
+                k = n_frame(fd, f->buf[a], a ? f->w.blen : f->dblen, &f->at[a], &f->len[a], &fr, 0);
+                if (k < 0) { look = 0; if (a) n_wlost(f, strerror(errno)); else { n_dstop(f); f->due = n_ms() + 1000; } break; }
+                if (k > 0) { if (a) n_winput(f, fr, k); else n_dinput(f, fr, k); }
+            } while (k > 0 && (a ? f->w.fd : f->dfd) == fd);
+        }
+    }
+    for (i = 0; i < N_MAXIF; i++) if (n_ifs[i] && n_ifs[i]->wifi && n_ifs[i]->wst >= W_ASSOC) n_wdrop(n_ifs[i]);
+    unlink(N_STATUS);
+    ftruncate(lock, 0);
+    return 0;
+}
+
+static int n_showstatus(const char *ifname)
+{
+    char line[256];
+    FILE *f = fopen(N_STATUS, "r");
+    size_t n = ifname ? strlen(ifname) : 0;
+    if (!f) { fprintf(stderr, "%s: net run is not there\n", prog); return 1; }
+    while (fgets(line, sizeof line, f)) if (!n || (!strncmp(line, ifname, n) && line[n] == ' ')) fputs(line, stdout);
+    fclose(f);
+    return finish_stdout();
 }
 
 static int t_net(int argc, char **argv)
@@ -1752,7 +2641,12 @@ static int t_net(int argc, char **argv)
     if (nops == 1 && !strcmp(ops[0], "test")) return n_test();
     if (nops == 2 && !strcmp(ops[0], "wlan")) return n_wlan(ops[1]);
     if (nops == 2 && !strcmp(ops[0], "scan")) return n_scan(ops[1]);
-    if (nops == 3 && !strcmp(ops[0], "join")) return n_join(ops[1], ops[2]);
+    if (nops == 1 && !strcmp(ops[0], "run")) return n_run();
+    if (nops == 1 && !strcmp(ops[0], "reload")) { if (n_poke() < 0) { fprintf(stderr, "%s: net run is not there\n", prog); return 1; } return 0; }
+    if (nops <= 2 && !strcmp(ops[0], "status")) return n_showstatus(nops == 2 ? ops[1] : NULL);
+    if (nops == 1 && !strcmp(ops[0], "known")) return n_showknown();
+    if (nops == 2 && !strcmp(ops[0], "save")) return n_save(ops[1]);
+    if (nops == 2 && !strcmp(ops[0], "forget")) return n_forget(ops[1]);
     if (!strcmp(ops[0], "dhcp")) {
         int dry = nops == 3 && !strcmp(ops[1], "dry");
         if (nops != 2 + dry) { fprintf(stderr, "usage: net dhcp [dry] IF\n"); return 2; }
