@@ -19020,7 +19020,13 @@ static void lx_dollar(struct lex *lx, int indq)
                     }
                     depth--;
                 } else if (c == '\n') lx->line++;
-                else if (c == '\'' || c == '"' || c == '`') break;
+                else if (c == '\'') break;
+                else if (c == '"') { lx_dq(lx); continue; }
+                else if (c == '$' && ((c = lx_at(lx, lx->pos + 1)) == '(' || c == '{')) { lx_dollar(lx, 1); continue; }
+                else if (c == '`') {
+                    lx->pos++;
+                    while ((c = lx_at(lx, lx->pos)) != '`') { if (c < 0) lx_fail(lx, "unterminated `"); if (c == '\\') lx->pos++; lx->pos++; }
+                }
                 lx->pos++;
             }
             lx->pos = save; lx->line = line; lx->hiteof = 0;
@@ -19814,7 +19820,7 @@ static size_t expand_brace(struct xs *x, const char *p, size_t n, size_t i, int 
     return e;
 }
 
-/* $(( )) ends with )) and holds no quotes; otherwise it is $( ( ) ) */
+/* $(( )) ends with )), past the quotes and the $( ) in it, and holds no '; otherwise it is $( ( ) ) */
 static size_t arith_end(const char *p, size_t n, size_t i)
 {
     size_t j = i + 3;
@@ -19822,7 +19828,10 @@ static size_t arith_end(const char *p, size_t n, size_t i)
     for (; j < n; j++) {
         if (p[j] == '(') depth++;
         else if (p[j] == ')') { if (!depth) return j + 1 < n && p[j + 1] == ')' ? j + 2 : 0; depth--; }
-        else if (p[j] == '\'' || p[j] == '"' || p[j] == '`') return 0;
+        else if (p[j] == '\'') return 0;
+        else if (p[j] == '"') j = skip_with(p, n, j, '"') - 1;
+        else if (p[j] == '`') j = skip_bq(p, n, j) - 1;
+        else if (p[j] == '$' && j + 1 < n && (p[j + 1] == '(' || p[j + 1] == '{')) j = skip_with(p, n, j, 'q') - 1;
     }
     return 0;
 }
@@ -19834,8 +19843,11 @@ static size_t expand_dollar(struct xs *x, const char *p, size_t n, size_t i, int
     if (c == '(') {
         size_t e;
         if (i + 2 < n && p[i + 2] == '(' && (e = arith_end(p, n, i))) {
-            char *s = expand_str(p + i + 3, e - 2 - (i + 3), XQ);
-            long v = arith_eval(s);
+            char *s = expand_str(p + i + 3, e - 2 - (i + 3), XQ), *a, *b;
+            long v;
+            for (a = b = s; *a; a++) if (*a != '"') *b++ = *a;
+            *b = 0;
+            v = arith_eval(s);
             free(s);
             sprintf(sh_numbuf, "%ld", v);
             xs_value(x, sh_numbuf, strlen(sh_numbuf), fl);
