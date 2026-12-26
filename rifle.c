@@ -15378,30 +15378,75 @@ static int t_pidof(int argc, char **argv)
     return finish_stdout() ? 1 : !found;
 }
 
-/* shared matcher for pgrep/pkill: returns matching pids via a callback flag */
-static int proc_match(int argc, char **argv, int start, int full, int exact, int inv, const char *pat,
-                      void (*hit)(int pid, const char *comm, void *ctx), void *ctx)
+/* what pgrep and pkill select by: a pattern, the owners, or both */
+struct pm { int full, exact, inv, neu, nru; uid_t eu[64], ru[64]; const char *pat; };
+
+static int pm_users(char *list, uid_t *u)
+{
+    int n = 0;
+    char *p;
+    for (p = strtok(list, ","); p; p = strtok(0, ",")) {
+        if (n == 64) die(2, "too many users");
+        if (lookup_user(p, &u[n++])) die(2, "unknown user '%s'", p);
+    }
+    if (!n) die(2, "no user given");
+    return n;
+}
+
+/* the options after argv[i][1] that both have; an unknown one is refused: what it stood for would be taken as the pattern */
+static int pm_opts(struct pm *m, int argc, char **argv, int i, const char *own, int *got)
+{
+    char *o, *v;
+    const char *k;
+    for (o = argv[i] + 1; *o; o++) {
+        if (*o == 'f') m->full = 1;
+        else if (*o == 'x') m->exact = 1;
+        else if (*o == 'v') m->inv = 1;
+        else if (*o == 'u' || *o == 'U') {
+            if (o[1]) v = o + 1;
+            else if (i + 1 < argc) v = argv[++i];
+            else die(2, "option -%c needs a user", *o);
+            if (*o == 'u') m->neu = pm_users(v, m->eu); else m->nru = pm_users(v, m->ru);
+            break;
+        } else if ((k = strchr(own, *o))) got[k - own] = 1;
+        else { say("unknown option -%c", *o); usage_error(); }
+    }
+    return i;
+}
+
+static int pm_owner(const struct pm *m, int pid)
+{
+    char st[2048], *p;
+    unsigned r, e;
+    int i;
+    if (!m->neu && !m->nru) return 1;
+    if (proc_slurp(pid, "status", st, sizeof st) <= 0 || !(p = strstr(st, "\nUid:"))) return 0;
+    r = strtoul(p + 5, &p, 10); e = strtoul(p, 0, 10);
+    for (i = 0; i < m->neu && m->eu[i] != e; i++) ;
+    if (m->neu && i == m->neu) return 0;
+    for (i = 0; i < m->nru && m->ru[i] != r; i++) ;
+    return !m->nru || i < m->nru;
+}
+
+static void proc_match(const struct pm *m, void (*hit)(int pid, const char *comm, void *ctx), void *ctx)
 {
     DIR *d;
     struct dirent *e;
-    int self = getpid(), found = 0;
-    (void)argc; (void)argv; (void)start;
+    int self = getpid();
     if (!(d = opendir("/proc"))) die(1, "/proc: %s", strerror(errno));
     while ((e = readdir(d))) {
-        int pid, m;
+        int pid, y;
         char comm[256], cmd[1024], *hay;
         if (!isdigit((unsigned char)e->d_name[0])) continue;
         pid = atoi(e->d_name);
         if (pid == self) continue;
         proc_comm(pid, comm, sizeof comm);
-        if (full) { proc_cmdline(pid, cmd, sizeof cmd, comm); hay = cmd; } else hay = comm;
+        if (m->full) { proc_cmdline(pid, cmd, sizeof cmd, comm); hay = cmd; } else hay = comm;
         if (!hay[0]) continue;
-        m = exact ? !strcmp(hay, pat) : (strstr(hay, pat) != NULL);
-        if (inv) m = !m;
-        if (m) { hit(pid, comm, ctx); found = 1; }
+        y = (!m->pat || (m->exact ? !strcmp(hay, m->pat) : strstr(hay, m->pat) != NULL)) && pm_owner(m, pid);
+        if (y != m->inv) hit(pid, comm, ctx);
     }
     closedir(d);
-    return found;
 }
 
 struct pg_ctx { int list, count, n; };
@@ -15416,21 +15461,18 @@ static void pg_hit(int pid, const char *comm, void *v)
 
 static int t_pgrep(int argc, char **argv)
 {
-    int i = 1, full = 0, exact = 0, inv = 0;
+    int i = 1, own[2] = { 0, 0 };
+    struct pm m = { 0 };
     struct pg_ctx c = { 0, 0, 0 };
-    for (; i < argc; i++) {
-        char *a = argv[i];
-        if (!strcmp(a, "--help")) { print_usage(); return 0; }
-        else if (!strcmp(a, "-l")) c.list = 1;
-        else if (!strcmp(a, "-f")) full = 1;
-        else if (!strcmp(a, "-x")) exact = 1;
-        else if (!strcmp(a, "-v")) inv = 1;
-        else if (!strcmp(a, "-c")) c.count = 1;
-        else if (a[0] == '-' && a[1]) ;
-        else break;
+    for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        if (!strcmp(argv[i], "--help")) { print_usage(); return 0; }
+        if (!strcmp(argv[i], "--")) { i++; break; }
+        i = pm_opts(&m, argc, argv, i, "lc", own);
     }
-    if (i >= argc) { say("no matching criteria specified"); usage_error(); }
-    proc_match(argc, argv, i, full, exact, inv, argv[i], pg_hit, &c);
+    c.list = own[0]; c.count = own[1];
+    m.pat = i < argc ? argv[i] : 0;
+    if (!m.pat && !m.neu && !m.nru) { say("no matching criteria specified"); usage_error(); }
+    proc_match(&m, pg_hit, &c);
     if (c.count) printf("%d\n", c.n);
     return finish_stdout() ? 1 : (c.n ? 0 : 1);
 }
@@ -15445,19 +15487,18 @@ static void pk_hit(int pid, const char *comm, void *v)
 
 static int t_pkill(int argc, char **argv)
 {
-    int i = 1, full = 0, exact = 0, inv = 0;
+    int i = 1, s;
+    struct pm m = { 0 };
     struct pk_ctx c = { SIGTERM, 0 };
-    for (; i < argc; i++) {
-        char *a = argv[i];
-        if (!strcmp(a, "--help")) { print_usage(); return 0; }
-        else if (!strcmp(a, "-f")) full = 1;
-        else if (!strcmp(a, "-x")) exact = 1;
-        else if (!strcmp(a, "-v")) inv = 1;
-        else if (a[0] == '-' && a[1]) { int s = sig_number(a + 1); if (s >= 0) c.sig = s; }
-        else break;
+    for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        if (!strcmp(argv[i], "--help")) { print_usage(); return 0; }
+        if (!strcmp(argv[i], "--")) { i++; break; }
+        if ((s = sig_number(argv[i] + 1)) >= 0) c.sig = s;
+        else i = pm_opts(&m, argc, argv, i, "", 0);
     }
-    if (i >= argc) { say("no matching criteria specified"); usage_error(); }
-    proc_match(argc, argv, i, full, exact, inv, argv[i], pk_hit, &c);
+    m.pat = i < argc ? argv[i] : 0;
+    if (!m.pat && !m.neu && !m.nru) { say("no matching criteria specified"); usage_error(); }
+    proc_match(&m, pk_hit, &c);
     return c.n ? 0 : 1;
 }
 
@@ -24079,11 +24120,11 @@ static const struct applet applets[] = {
     { "od", t_od, "[OPTION]... [FILE]...", "Write an unambiguous representation, octal bytes by default, of FILE to standard output." },
     { "paste", t_paste, "[OPTION]... [FILE]...", "Merge lines of files side by side." },
     { "pathchk", t_pathchk, "[OPTION]... NAME...", "Check whether file names are valid or portable." },
-    { "pgrep", t_pgrep, "[-lfxvc] PATTERN", "Print the IDs of processes whose name matches PATTERN." },
+    { "pgrep", t_pgrep, "[-lfxvc] [-u USER,...] [-U USER,...] [PATTERN]", "Print the IDs of processes whose name matches PATTERN, whose effective (-u) or real (-U) user is USER." },
     { "pidof", t_pidof, "[-s] [-o PID] NAME...", "Print the IDs of running processes with the given name." },
     { "peek", t_peek, "[FILE]...", "Show FILEs a screen at a time." },
     { "pinky", t_pinky, "[OPTION]... [USER]...", "Print brief information about logged-in users." },
-    { "pkill", t_pkill, "[-SIGNAL] [-fxv] PATTERN", "Signal processes whose name matches PATTERN." },
+    { "pkill", t_pkill, "[-SIGNAL] [-fxv] [-u USER,...] [-U USER,...] [PATTERN]", "Signal processes whose name matches PATTERN, whose effective (-u) or real (-U) user is USER." },
     { "pmap", t_pmap, "PID...", "Print the memory map of a process." },
     { "printenv", t_printenv, "[OPTION]... [VARIABLE]...", "Print the values of the given environment VARIABLEs, or all of them." },
     { "printf", t_printf, "FORMAT [ARGUMENT]...", "Print ARGUMENT(s) according to FORMAT." },
