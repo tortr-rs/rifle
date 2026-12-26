@@ -2128,3 +2128,9 @@ printf '%s\n' 'permit nopass "nopass"' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g
 printf '%s\n' 'permit "unterminated' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
 printf '%s\n' 'permit nopass USERX\npermit USERX cmd ls' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c ls
 printf '%s\n' 'permit nopass USERX' | sed "s/USERX/$(id -un)/g; s/\\\\n/\\n/g" > c; $X doas -C c -s ls
+# pgrep and pkill by owner
+sleep 7.31 & $X pgrep -u "$(id -u)" -f 'sleep 7.31' | grep -cx $!; $X pgrep -U "$(id -un)" -f 'sleep 7.31' | grep -cx $!; kill $!
+sleep 7.32 & $X pgrep -u nobody,$(id -un) -f 'sleep 7.32' | grep -cx $!; $X pgrep -u nobody -f 'sleep 7.32'; echo $?; kill $!
+sleep 7.33 & $X pkill -U nobody -fx 'sleep 7.33'; echo $?; $X pkill -u nobody 'sleep'; echo $?; kill -0 $! && echo alive; $X pkill -KILL -u "$(id -un)" -fx 'sleep 7.33'; echo $?; wait $!; echo $?
+$X pkill -u nosuchuser sleep 2>/dev/null
+$X pgrep -u 2>/dev/null
