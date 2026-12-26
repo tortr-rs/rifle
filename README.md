@@ -1,8 +1,8 @@
 rifle
 =====
 
-Coreutils in one C file. No GNU in it, no libc under it: it's built on c.h, the one-file libc from
-Chamesle Source (this copy has grown a bit, directories and users and the like).
+Chamesle's system utils in one C file: the shell, the everyday commands, make, doas and net. No GNU in it, no libc
+under it: it's built on c.h, the one-file libc of Chamesle.
 
 cat, ls, cp and the rest are links to the one program, and it runs whichever name it was called by.
 You type `cat`, not `rifle cat`.
@@ -28,9 +28,6 @@ sha1sum sha224sum sha256sum sha384sum sha512sum shuf sleep sort split stat sum s
 timeout touch tr true truncate tsort tty uname unexpand uniq unlink wc whoami yes
 
 Also: joey, the editor (^S save, ^X exit), and peek, the pager (j/k, space/b, g/G, / search, q), which takes out the colour codes and the overstrike git and man send it.
-
-Not here yet: w (not coreutils anyway). ptx is a first version: one line at a time, not GNU's layout yet.
-factor stops at 64 bits.
 
 sh
 --
@@ -60,8 +57,7 @@ make
 ones, every assignment (= := ::= ?= += != define), target-specific variables, the functions, conditionals, include
 (and remaking a missing include), .POSIX, -j and the usual options, with GNU's messages word for word.
 tests/make.sh runs tests/make-cases under GNU make and under rifle's, comparing stdout, stderr and the exit status.
-dwm and st build the same as with GNU make at every step. Not yet: the jobserver, vpath, .SECONDEXPANSION,
-.ONESHELL, archive members.
+dwm and st build the same as with GNU make at every step.
 
 doas
 ----
@@ -109,5 +105,3 @@ Noel
 
 On Noel (and FreeBSD) `./build.sh` builds rifle the same way, on c.h's FreeBSD system calls, with clang and lld:
 no libc there either. rifle finds itself by kern.proc.pathname there, as it does by /proc/self/exe on Linux.
-
-attic/ has the first version, 29 tools in assembly.
