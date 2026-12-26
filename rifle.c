@@ -115,62 +115,6 @@ int cmd_ptx(int argc, char **argv) {
     return 0;
 }
 
-//joey editor
-    int cmd_joey(int argc, char **argv) {
-    if (argc < 2) return 1;
-    char c, seq[2];
-    int len = 0, pos = 0, cap = 65536;
-    char *buf = xmalloc(cap);                     /* grows as needed: no size limit */
-    FILE *f = fopen(argv[1], "r");
-    if (f) {
-        size_t r;
-        while ((r = fread(buf + len, 1, cap - len, f)) > 0) {
-            len += r;
-            if (len == cap) { cap *= 2; buf = xrealloc(buf, cap); }
-        }
-        fclose(f);
-    }
-
-    struct termios orig, raw;
-    tcgetattr(0, &orig); raw = orig;
-    raw.c_lflag &= ~(ECHO | ICANON | ISIG);
-    raw.c_iflag &= ~(IXON | ICRNL);
-    tcsetattr(0, TCSAFLUSH, &raw);
-
-    while (1) {
-        int r = 2, col = 1;
-        for (int i = 0; i < pos; i++)
-            if (buf[i] == '\n') { r++; col = 1; } else col++;
-        dprintf(1, "\x1b[2J\x1b[H\x1b[7m joey: %s  [^S Save  ^X Exit] \x1b[0m\n", argv[1]);
-        write(1, buf, len);
-        dprintf(1, "\x1b[%d;%dH", r, col);
-
-        if (read(0, &c, 1) <= 0 || c == 24) break;
-        if (c == 19) {
-            if ((f = fopen(argv[1], "w"))) { fwrite(buf, 1, len, f); fclose(f); }
-        } else if (c == 27 && read(0, seq, 2) == 2 && seq[0] == '[') {
-            if (seq[1] == 'D' && pos > 0) pos--;
-            else if (seq[1] == 'C' && pos < len) pos++;
-            else if (seq[1] == 'A') while (pos > 0 && buf[--pos] != '\n');
-            else if (seq[1] == 'B') while (pos < len && buf[pos++] != '\n');
-        } else if ((c == 127 || c == 8) && pos > 0) {
-            memmove(buf + pos - 1, buf + pos, len - pos);
-            pos--; len--;
-        } else if (c == '\r' || (c >= 32 && c < 127)) {
-            if (len + 1 >= cap) { cap *= 2; buf = xrealloc(buf, cap); }
-            memmove(buf + pos + 1, buf + pos, len - pos);
-            buf[pos++] = (c == '\r') ? '\n' : c;
-            len++;
-        }
-    }
-
-    tcsetattr(0, TCSAFLUSH, &orig);
-    write(1, "\x1b[2J\x1b[H", 7);
-    free(buf);
-    return 0;
-}
-
-
 /* ---- options ----
  * getopt_long, more or less: options between operands, -abc and -s5, --name=x, short forms of long names.
  * a leading + in the short list stops at the first operand. what's left lands in ops */
@@ -299,6 +243,326 @@ static int lookup_group(const char *s, gid_t *g)
     if ((p = getgrnam(s))) { *g = p->gr_gid; return 0; }
     if (parse_ulong(s, &n)) { *g = n; return 0; }
     return -1;
+}
+
+//joey editor
+static struct {
+    char *b, *name, *path;          /* the text, the name given, the file behind it */
+    size_t n, cap, pos, top, left;
+    int rows, cols, dirty, isnew;
+    struct stat st;
+    char msg[256];
+} jo;
+static volatile sig_atomic_t jo_sig;
+static void jo_onsig(int s) { if (s != SIGWINCH) jo_sig = s; }
+
+static int jo_width(unsigned c)
+{
+    static const unsigned z[][2] = { { 0x300, 0x36f }, { 0x591, 0x5bd }, { 0x610, 0x61a }, { 0x64b, 0x65f }, { 0x1ab0, 0x1aff }, { 0x1dc0, 0x1dff },
+        { 0x200b, 0x200f }, { 0x20d0, 0x20ff }, { 0x302a, 0x302d }, { 0xfe00, 0xfe0f }, { 0xfe20, 0xfe2f } };
+    static const unsigned d[][2] = { { 0x1100, 0x115f }, { 0x2e80, 0x303e }, { 0x3041, 0xa4cf }, { 0xa960, 0xa97f }, { 0xac00, 0xd7a3 }, { 0xf900, 0xfaff },
+        { 0xfe30, 0xfe6f }, { 0xff00, 0xff60 }, { 0xffe0, 0xffe6 }, { 0x1f300, 0x1f64f }, { 0x1f680, 0x1f6ff }, { 0x1f900, 0x1f9ff }, { 0x20000, 0x3fffd } };
+    unsigned i;
+    for (i = 0; i < sizeof z / sizeof *z; i++) if (c >= z[i][0] && c <= z[i][1]) return 0;
+    for (i = 0; i < sizeof d / sizeof *d; i++) if (c >= d[i][0] && c <= d[i][1]) return 2;
+    return c < 160 || (c >= 0xd800 && c < 0xe000) || c > 0x10ffff ? -1 : 1;
+}
+
+/* one character at i: how many bytes, how many columns at column col. bytes that are no UTF-8 are one by one */
+static int jo_char(size_t i, size_t col, int *w)
+{
+    unsigned char c = jo.b[i];
+    int k = c < 0xc2 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : c < 0xf5 ? 4 : 1, j;
+    unsigned u = k > 1 ? c & (0x7f >> k) : c;
+    if (c == '\t') { *w = 8 - col % 8; return 1; }
+    if (c < 32 || c == 127) { *w = 2; return 1; }
+    *w = 1;
+    if (k == 1 || i + k > jo.n) return 1;
+    for (j = 1; j < k; j++) {
+        if ((jo.b[i + j] & 0xc0) != 0x80) return 1;
+        u = u << 6 | (jo.b[i + j] & 0x3f);
+    }
+    *w = jo_width(u);
+    if (*w < 0) { *w = 1; return 1; }
+    return k;
+}
+static size_t jo_bol(size_t i) { while (i > 0 && jo.b[i - 1] != '\n') i--; return i; }
+static size_t jo_eol(size_t i) { while (i < jo.n && jo.b[i] != '\n') i++; return i; }
+static size_t jo_col(size_t to)
+{
+    size_t i = jo_bol(to), col = 0;
+    int w;
+    while (i < to) { i += jo_char(i, col, &w); col += w; }
+    return col;
+}
+static size_t jo_at(size_t bol, size_t want)
+{
+    size_t col = 0, i = bol;
+    int w, k;
+    while (i < jo.n && jo.b[i] != '\n') {
+        k = jo_char(i, col, &w);
+        if (col + w > want) break;
+        i += k; col += w;
+    }
+    return i;
+}
+static size_t jo_prev(size_t i)
+{
+    size_t j = i, k;
+    int w;
+    if (!i) return 0;
+    while (j > 0 && i - j < 4) { j--; if ((jo.b[j] & 0xc0) != 0x80) break; }
+    for (k = j; k < i; ) { j = k; k += jo_char(k, 0, &w); }
+    while (j > 0 && jo.b[j] != '\n' && (unsigned char)jo.b[j] >= 0xcc && (jo_char(j, 0, &w), w == 0)) return jo_prev(j);
+    return j;
+}
+static size_t jo_next(size_t i)
+{
+    int w;
+    if (i >= jo.n) return i;
+    i += jo_char(i, 0, &w);
+    while (i < jo.n && jo.b[i] != '\n') { int k = jo_char(i, 0, &w); if (w) break; i += k; }
+    return i;
+}
+
+static char *jo_o;
+static size_t jo_on, jo_ocap;
+static void jo_out(const char *fmt, ...)
+{
+    va_list ap;
+    if (jo_on + 4096 > jo_ocap) jo_o = xrealloc(jo_o, jo_ocap = jo_ocap * 2 + 65536);
+    va_start(ap, fmt); jo_on += vsnprintf(jo_o + jo_on, 4096, fmt, ap); va_end(ap);
+}
+static void jo_draw(void)
+{
+    struct winsize ws;
+    size_t cur, i, col;
+    int y, w, k;
+    jo_on = 0;
+    if (jo.top > jo.n) jo.top = jo.n;
+    jo.top = jo_bol(jo.top);
+    jo.rows = 24; jo.cols = 80;
+    if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 1 && ws.ws_col > 8) { jo.rows = ws.ws_row; jo.cols = ws.ws_col; }
+    if (jo.top > jo.pos) jo.top = jo_bol(jo.pos);
+    for (y = 2, i = jo_bol(jo.pos); i > jo.top; i = jo_bol(i - 1)) if (++y > jo.rows) { jo.top = jo_bol(jo.pos); for (y = jo.rows / 2; y > 1 && jo.top > 0; y--) jo.top = jo_bol(jo.top - 1); break; }
+    cur = jo_col(jo.pos);
+    if (cur < jo.left) jo.left = cur > 8 ? cur - 8 : 0;
+    if (cur >= jo.left + jo.cols - 1) jo.left = cur - jo.cols + 9;
+    jo_out("\x1b[?25l\x1b[H\x1b[7m%.*s\x1b[0m\x1b[K", jo.cols - 1, jo.msg);
+    for (i = jo.top, y = 2; y <= jo.rows; y++) {
+        jo_out("\x1b[%d;1H", y);
+        for (col = 0; i < jo.n && jo.b[i] != '\n'; col += w) {
+            k = jo_char(i, col, &w);
+            if (col >= jo.left && col + w <= jo.left + jo.cols - 1) {
+                unsigned char c = jo.b[i];
+                if (c == '\t') jo_out("%*s", w, "");
+                else if (c < 32 || c == 127) jo_out("\x1b[7m^%c\x1b[0m", c ^ 64);
+                else if (k == 1 && c > 127) jo_out("\x1b[7m?\x1b[0m");
+                else { jo_out(""); memcpy(jo_o + jo_on, jo.b + i, k); jo_on += k; }
+            } else if (col < jo.left && col + w > jo.left) jo_out("%*s", (int)(col + w - jo.left), "");
+            else if (col >= jo.left + jo.cols - 1) { i = jo_eol(i); break; }
+            i += k;
+        }
+        jo_out("\x1b[K");
+        if (i < jo.n) i++;
+        else if (y < jo.rows) { jo_out("\x1b[J"); break; }
+    }
+    for (y = 2, i = jo_bol(jo.pos); i > jo.top; i = jo_bol(i - 1)) y++;
+    jo_out("\x1b[%d;%dH\x1b[?25h", y, (int)(cur - jo.left) + 1);
+    write_all(1, jo_o, jo_on);
+}
+static void jo_title(const char *s)
+{
+    snprintf(jo.msg, sizeof jo.msg, " joey: %s%s  %s ", jo.name, jo.dirty ? "*" : "", s ? s : "[^S Save  ^X Exit]");
+}
+
+static int jo_put(int fd) { return write_all(fd, jo.b, jo.n) || fsync(fd) ? -1 : 0; }
+
+/* the text somewhere, when the file itself cannot have it. where is what is said */
+static int jo_rescue(char *where, size_t max)
+{
+    const char *home = getenv("HOME"), *b = strrchr(jo.path, '/');
+    int i, fd;
+    for (i = 0; i < 3; i++) {
+        if (i == 0) snprintf(where, max, "%s.joey-XXXXXX", jo.path);
+        else snprintf(where, max, "%s/%s.joey-XXXXXX", i == 1 && home ? home : "/var/tmp", b ? b + 1 : jo.path);
+        if ((fd = mkstemp(where)) < 0) continue;
+        if (!jo_put(fd) && !close(fd)) return 0;
+        close(fd); unlink(where);
+    }
+    return -1;
+}
+
+/* the new text goes into a file beside the old one, which it replaces when all of it is on the disk. where that would
+ * change more than the text (another owner, more names for the file) or is not allowed, the text is kept in a second
+ * file while the first is written */
+static int jo_save(void)
+{
+    char tmp[PATH_MAX + 32], *s;
+    struct stat st;
+    int fd = -1, e, have = !stat(jo.path, &st);
+    if (have && !S_ISREG(st.st_mode)) { jo_title("not saved: it is no plain file any more"); return -1; }
+    if (have && (jo.isnew || st.st_ino != jo.st.st_ino || st.st_size != jo.st.st_size || st.st_mtime != jo.st.st_mtime)) {
+        jo.isnew = 0; jo.st = st;
+        jo_title("NOT saved: somebody else changed the file. ^S again writes over it");
+        return -1;
+    }
+    if (have && access(jo.path, W_OK)) goto bad;
+    snprintf(tmp, sizeof tmp, "%s.joey-XXXXXX", jo.path);
+    if ((!have || st.st_nlink == 1) && (fd = mkstemp(tmp)) >= 0) {
+        mode_t um = umask(0);
+        umask(um);
+        if ((!have || !fchown(fd, st.st_uid, st.st_gid)) && !fchmod(fd, have ? st.st_mode & 07777 : 0666 & ~um)) {
+            if (jo_put(fd) || close(fd) || rename(tmp, jo.path)) { e = errno; close(fd); unlink(tmp); errno = e; goto bad; }
+            if ((s = strrchr(tmp, '/'))) *s = 0; else strcpy(tmp, ".");
+            if ((fd = open(*tmp ? tmp : "/", O_RDONLY)) >= 0) { fsync(fd); close(fd); }
+            goto ok;
+        }
+        close(fd); unlink(tmp);
+    }
+    if (!have) { if ((fd = open(jo.path, O_WRONLY | O_CREAT | O_EXCL, 0666)) < 0) goto bad; }
+    else {
+        if ((fd = open(jo.path, O_WRONLY)) < 0) goto bad;
+        if (jo_rescue(tmp, sizeof tmp)) { e = errno; close(fd); errno = e; goto bad; }
+    }
+    if (jo_put(fd) || ftruncate(fd, jo.n) || fsync(fd)) {
+        e = errno; close(fd);
+        if (have) { snprintf(jo.msg, sizeof jo.msg, " joey: %s: %s. your text is in %s ", jo.name, strerror(e), tmp); return -1; }
+        unlink(jo.path); errno = e; goto bad;
+    }
+    close(fd);
+    if (have) unlink(tmp);
+ok:
+    stat(jo.path, &jo.st);
+    jo.dirty = jo.isnew = 0;
+    jo_title("[saved  ^X Exit]");
+    return 0;
+bad:
+    snprintf(tmp, sizeof tmp, "NOT saved: %s", strerror(errno));
+    jo_title(tmp);
+    return -1;
+}
+
+/* the file at the end of the links, which are to stay links */
+static char *jo_follow(const char *s)
+{
+    char *p = xstrdup(s), *q, *e, to[PATH_MAX];
+    ssize_t n;
+    int i;
+    for (i = 0; i < 32 && (n = readlink(p, to, sizeof to - 1)) > 0; i++) {
+        to[n] = 0;
+        e = *to == '/' ? NULL : strrchr(p, '/');
+        q = xmalloc((e ? e - p + 1 : 0) + n + 1);
+        if (e) memcpy(q, p, e - p + 1);
+        strcpy(q + (e ? e - p + 1 : 0), to);
+        free(p); p = q;
+    }
+    return p;
+}
+
+static int jo_key(void)
+{
+    unsigned char c;
+    ssize_t r;
+    while ((r = read(0, &c, 1)) < 0 && errno == EINTR && !jo_sig) jo_draw();
+    return r == 1 ? c : -1;
+}
+static int jo_soon(void) { struct pollfd p = { 0, POLLIN, 0 }; return poll(&p, 1, 50) == 1 ? jo_key() : -1; }
+
+static void jo_insert(int c)
+{
+    if (jo.n + 1 >= jo.cap) jo.b = xrealloc(jo.b, jo.cap *= 2);
+    memmove(jo.b + jo.pos + 1, jo.b + jo.pos, jo.n - jo.pos);
+    jo.b[jo.pos++] = c; jo.n++; jo.dirty = 1;
+}
+static void jo_cut(size_t a, size_t b)
+{
+    if (a == b) return;
+    memmove(jo.b + a, jo.b + b, jo.n - b);
+    jo.n -= b - a; jo.pos = a; jo.dirty = 1;
+}
+
+int cmd_joey(int argc, char **argv) {
+    static const int sigs[] = { SIGHUP, SIGTERM, SIGWINCH };
+    struct sigaction sa = { 0 };
+    struct termios orig, raw;
+    char where[PATH_MAX + 32];
+    unsigned long line = 0;
+    size_t want = 0, i;
+    ssize_t r;
+    int c, fd, k, lost = 0, updown = 0;
+
+    if (argc > 2 && argv[1][0] == '+' && parse_ulong(argv[1] + 1, &line)) { argv++; argc--; }
+    if (argc == 2 && !strcmp(argv[1], "--help")) { print_usage(); return 0; }
+    if (argc != 2) { fprintf(stderr, "usage: joey [+LINE] FILE\n"); return 1; }
+    if (!isatty(0) || !isatty(1)) die(1, "needs a terminal");
+    jo.name = argv[1];
+    jo.path = jo_follow(argv[1]);
+    jo.b = xmalloc(jo.cap = 65536);
+    if ((fd = open(jo.path, O_RDONLY | O_NONBLOCK)) < 0) {
+        if (errno != ENOENT) die(1, "%s: %s", argv[1], strerror(errno));
+        jo.isnew = 1;
+    } else {
+        if (fstat(fd, &jo.st) || !S_ISREG(jo.st.st_mode)) die(1, "%s: not a plain file", argv[1]);
+        while ((r = read(fd, jo.b + jo.n, jo.cap - jo.n)) > 0)
+            if ((jo.n += r) == jo.cap) jo.b = xrealloc(jo.b, jo.cap *= 2);
+        if (r < 0) die(1, "%s: %s", argv[1], strerror(errno));
+        close(fd);
+    }
+    while (line > 1 && jo.pos < jo.n) { jo.pos = jo_eol(jo.pos); if (jo.pos < jo.n) jo.pos++; line--; }
+
+    tcgetattr(0, &orig); raw = orig;
+    raw.c_lflag &= ~(ECHO | ICANON | ISIG | IEXTEN);
+    raw.c_iflag &= ~(IXON | ICRNL | ISTRIP);
+    raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
+    sa.sa_handler = jo_onsig;
+    for (k = 0; k < 3; k++) sigaction(sigs[k], &sa, NULL);
+    tcsetattr(0, TCSAFLUSH, &raw);
+    jo_title(jo.isnew ? "[new file  ^S Save  ^X Exit]" : access(jo.path, W_OK) ? "[you may not write it  ^X Exit]" : NULL);
+
+    for (;;) {
+        jo_draw();
+        if ((c = jo_key()) < 0) { lost = jo.dirty; break; }
+        jo_title(NULL);
+        if (!updown) want = jo_col(jo.pos);
+        updown = 0;
+        if (c == 24) {
+            if (!jo.dirty) break;
+            jo_title("changed. save it? y, n, or anything else to stay");
+            jo_draw();
+            if ((c = jo_key()) < 0) { lost = 1; break; }
+            if (c == 'n' || c == 'N') break;
+            if ((c == 'y' || c == 'Y') && !jo_save()) break;
+            if (c != 'y' && c != 'Y') jo_title(NULL);
+        } else if (c == 19) jo_save();
+        else if (c == 27) {
+            if ((c = jo_soon()) != '[' && c != 'O') continue;
+            for (k = 0, c = jo_soon(); c >= '0' && c <= ';'; c = jo_soon()) k = c == ';' ? k : k * 10 + c - '0';
+            if (c == 'D') jo.pos = jo_prev(jo.pos);
+            else if (c == 'C') jo.pos = jo_next(jo.pos);
+            else if (c == 'H' || (c == '~' && (k == 1 || k == 7))) jo.pos = jo_bol(jo.pos);
+            else if (c == 'F' || (c == '~' && (k == 4 || k == 8))) jo.pos = jo_eol(jo.pos);
+            else if (c == '~' && k == 3) jo_cut(jo.pos, jo_next(jo.pos));
+            else if (c == 'A' || c == 'B' || (c == '~' && (k == 5 || k == 6))) {
+                updown = 1;
+                for (i = c == '~' ? jo.rows - 2 : 1; i > 0; i--)
+                    if (c == 'A' || (c == '~' && k == 5)) { size_t b = jo_bol(jo.pos); jo.pos = b ? jo_at(jo_bol(b - 1), want) : jo.pos; }
+                    else { size_t e = jo_eol(jo.pos); jo.pos = e < jo.n ? jo_at(e + 1, want) : jo.pos; }
+            }
+            jo_title(NULL);
+        } else if (c == 127 || c == 8) jo_cut(jo_prev(jo.pos), jo.pos);
+        else if (c == '\r' || c == '\n') jo_insert('\n');
+        else if (c == '\t' || (c >= 32 && c != 127)) {
+            jo_insert(c);
+            for (k = c < 0xc2 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : c < 0xf5 ? 3 : 0; k > 0 && (c = jo_soon()) >= 0; k--) jo_insert(c);
+        }
+        if (jo.dirty && jo.msg[0] && strstr(jo.msg, "[^S")) jo_title(NULL);
+    }
+    if (lost && !jo_rescue(where, sizeof where)) lost = 2;
+    tcsetattr(0, TCSAFLUSH, &orig);
+    write_all(1, "\x1b[0m\x1b[2J\x1b[H", 11);
+    if (lost) say(lost == 2 ? "the terminal went away, your text is in %s" : "the terminal went away and there was no room for your text", where);
+    return lost ? 1 : 0;
 }
 
 /* ---- modes ----
@@ -23790,7 +24054,7 @@ static const struct applet applets[] = {
     { "net", t_net, "[IF [up|down|ADDR/N|del ADDR]] | route GW|- | dhcp [dry] IF | wlan DEV | scan IF | run | status | save SSID | forget SSID | known | test", "Look after the network: cables, dhcp and Wi-Fi; or show and set interfaces and routes by hand." },
     { "id", t_id, "[OPTION]... [USER]", "Print user and group information for the specified USER, or for the current user." },
     { "install", t_install, "[OPTION]... SOURCE... DIRECTORY", "Copy files and set attributes." },
-    { "joey", cmd_joey, "FILE", "Edit FILE." },
+    { "joey", cmd_joey, "[+LINE] FILE", "Edit FILE." },
     { "join", t_join, "[OPTION]... FILE1 FILE2", "For each pair of input lines with identical join fields, write a line to standard output." },
     { "kill", t_kill, "[-s SIGNAL | -SIGNAL] PID...", "Send a signal to processes, or list the signal names with -l." },
     { "killall", t_killall, "[-SIGNAL] [-ql] NAME...", "Send a signal to all processes with the given name." },
