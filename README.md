@@ -89,6 +89,11 @@ renews it, writes /etc/resolv.conf, and moves the default route to a cable when 
     net save SSID            know a network, the passphrase from standard input, empty for an open one
     net forget SSID          net known lists them; each is a file in /etc/net/wifi, root's own
 
+    wifictl scan|on|off wlan0   what a desktop may run as root, and no more: a scan as a list, on and off
+    wifictl join|use|forget SSID  join takes the passphrase from standard input
+
+In doas.conf: `permit nopass :wheel as root cmd wifictl`.
+
 WPA2 with CCMP, hidden and open networks. A key that is in is never put in again (KRACK).
 
 /etc/net/IF is for one interface what is wanted in place of DHCP, a line each: `address 10.0.0.2/24`, `route 10.0.0.1`,

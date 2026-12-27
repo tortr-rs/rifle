@@ -1863,13 +1863,12 @@ static int n_event(const unsigned char *m, int n, int *type, char *ifname)
 
 static int n_cmpbss(const void *a, const void *b) { return ((const struct n_bss *)b)->dbm - ((const struct n_bss *)a)->dbm; }
 
-static int n_scan(const char *ifname)
+static int n_doscan(const char *ifname, struct n_bss *bs, int max)
 {
-    static struct n_bss bs[128];
-    int n, i, j, rt = socket(N_PF_ROUTE, SOCK_RAW, 0);
+    int n, rt = socket(N_PF_ROUTE, SOCK_RAW, 0);
     long long end = n_ms() + 12000;
     n_setflag(ifname, N_IFF_UP, 1);
-    if (n_scanask(ifname, 0, 0, NULL) < 0) { perr("scan on %s", ifname); return 1; }
+    if (n_scanask(ifname, 0, 0, NULL) < 0) { perr("scan on %s", ifname); if (rt >= 0) close(rt); return -1; }
     while (rt >= 0 && (n = end - n_ms()) > 0) {
         unsigned char m[2048];
         struct pollfd p = { rt, POLLIN, 0 };
@@ -1880,8 +1879,16 @@ static int n_scan(const char *ifname)
         if (n_event(m, n, &t, nm) == 105 && !strcmp(nm, ifname)) break;
     }
     if (rt >= 0) close(rt);
-    if ((n = n_scanlist(ifname, bs, 128)) < 0) { perr("scan on %s", ifname); return 1; }
+    if ((n = n_scanlist(ifname, bs, max)) < 0) { perr("scan on %s", ifname); return -1; }
     qsort(bs, n, sizeof *bs, n_cmpbss);
+    return n;
+}
+
+static int n_scan(const char *ifname)
+{
+    static struct n_bss bs[128];
+    int n, i, j;
+    if ((n = n_doscan(ifname, bs, 128)) < 0) return 1;
     for (i = 0; i < n; i++) {
         printf("%02x:%02x:%02x:%02x:%02x:%02x %4d %5d %-5s ", bs[i].bssid[0], bs[i].bssid[1], bs[i].bssid[2],
             bs[i].bssid[3], bs[i].bssid[4], bs[i].bssid[5], bs[i].dbm, bs[i].freq, n_sec(&bs[i]));
@@ -2928,6 +2935,93 @@ static int t_net(int argc, char **argv)
     if (!strcmp(ops[1], "down")) return n_setflag(ops[0], N_IFF_UP, 0);
     return n_addr(ops[0], ops[1], 0);
 }
+
+/* wifictl: what a desktop may do to Wi-Fi, and nothing else, so that doas can let wheel run it without a password.
+ * Everything it takes is a network's name or a wlan's, checked here; a passphrase comes on standard input only. */
+
+static int n_wlanname(const char *s)
+{
+    size_t n = strlen(s);
+    return n > 4 && n < 8 && !strncmp(s, "wlan", 4) && strspn(s + 4, "0123456789") == n - 4;
+}
+
+/* "off" in /etc/net/IF comes or goes; the other lines stay */
+static int n_offline(const char *ifname, int off)
+{
+    char path[64], tmp[64], line[128], word[8], keep[1024];
+    size_t len = 0;
+    FILE *f;
+    int fd;
+    snprintf(path, sizeof path, "/etc/net/%s", ifname);
+    snprintf(tmp, sizeof tmp, "/etc/net/.%s.new", ifname);
+    if ((f = fopen(path, "r"))) {
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "%7s", word) == 1 && !strcmp(word, "off")) continue;
+            if (len + strlen(line) < sizeof keep) { strcpy(keep + len, line); len += strlen(line); }
+        }
+        fclose(f);
+    }
+    if (off && len + 5 < sizeof keep) len += snprintf(keep + len, sizeof keep - len, "%soff\n", len && keep[len - 1] != '\n' ? "\n" : "");
+    mkdir("/etc/net", 0755);
+    unlink(tmp);
+    if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0) { perr("%s", tmp); return 1; }
+    if (write(fd, keep, len) != (ssize_t)len || fchmod(fd, 0644) < 0 || close(fd) < 0 || rename(tmp, path) < 0) { perr("%s", path); unlink(tmp); return 1; }
+    if (off) n_setflag(ifname, N_IFF_UP, 0);
+    if (n_poke() < 0) { fprintf(stderr, "%s: net run is not there\n", prog); return 1; }
+    return 0;
+}
+
+/* scan: a line for each: dBm, security, known or -, the name in hex */
+static int n_wifiscan(const char *ifname)
+{
+    static struct n_bss bs[128];
+    char p[64], line[16];
+    int n, i, j, off = 0;
+    FILE *f;
+    snprintf(p, sizeof p, "/etc/net/%s", ifname);
+    if ((f = fopen(p, "r"))) {
+        while (fgets(line, sizeof line, f)) { char w[8]; if (sscanf(line, "%7s", w) == 1 && !strcmp(w, "off")) off = 1; }
+        fclose(f);
+    }
+    if (off) { fprintf(stderr, "%s: %s is off\n", prog, ifname); return 1; }
+    if ((n = n_doscan(ifname, bs, 128)) < 0) return 1;
+    n_loadnets();
+    for (i = 0; i < n; i++) {
+        int known = 0;
+        for (j = 0; j < n_nnets; j++)
+            known |= n_nets[j].ssidlen == bs[i].ssidlen && !memcmp(n_nets[j].ssid, bs[i].ssid, bs[i].ssidlen);
+        printf("%d %s %s ", bs[i].dbm, n_sec(&bs[i]), known ? "known" : "-");
+        for (j = 0; j < bs[i].ssidlen; j++) printf("%02x", bs[i].ssid[j]);
+        putchar('\n');
+    }
+    memset(n_nets, 0, sizeof n_nets);
+    return finish_stdout();
+}
+
+static int t_wifictl(int argc, char **argv)
+{
+    const char *verb = argc == 3 ? argv[1] : "", *arg = argc == 3 ? argv[2] : "";
+    int iface = !strcmp(verb, "scan") || !strcmp(verb, "on") || !strcmp(verb, "off");
+    int name = !strcmp(verb, "join") || !strcmp(verb, "use") || !strcmp(verb, "forget");
+    if ((!iface && !name) || (iface && !n_wlanname(arg)) || (name && (!*arg || strlen(arg) > 32))) {
+        fprintf(stderr, "usage: wifictl scan|on|off wlanN | join|use|forget NAME\n");
+        return 2;
+    }
+    if (geteuid()) { fprintf(stderr, "%s: needs root\n", prog); return 1; }
+    umask(022);
+    if (!strcmp(verb, "scan")) return n_wifiscan(arg);
+    if (iface) return n_offline(arg, verb[1] == 'f');
+    if (!strcmp(verb, "join")) return n_save(arg);
+    if (!strcmp(verb, "forget")) return n_forget(arg);
+    /* shortcut: use only prefers it (+25 dB, n_wpick); a much stronger known one still wins, until net can be told */
+    {
+        char file[104], path[160];
+        n_ssidfile(arg, file);
+        snprintf(path, sizeof path, N_WIFI "/%s", file);
+        if (utimensat(AT_FDCWD, path, NULL, 0) < 0) { perr("%s", arg); return 1; }
+        return n_poke() < 0;
+    }
+}
 #else
 static int t_net(int argc, char **argv)
 {
@@ -2935,6 +3029,7 @@ static int t_net(int argc, char **argv)
     fprintf(stderr, "%s: net: Noel only\n", prog);
     return 1;
 }
+static int t_wifictl(int argc, char **argv) { return t_net(argc, argv); }
 #endif
 
 /* ---- printenv env ---- */
@@ -24184,6 +24279,7 @@ static const struct applet applets[] = {
     { "which", t_which, "[-a] NAME...", "Show the full path of a command, the way the shell would find it." },
     { "who", t_who, "[OPTION]... [FILE] [am i]", "Print information about users who are currently logged in." },
     { "whoami", t_whoami, "", "Print the user name for the current effective user ID." },
+    { "wifictl", t_wifictl, "scan|on|off wlanN | join|use|forget NAME", "The little of net that a desktop may run as root: the passphrase of join comes on standard input." },
     { "why", t_why, "FILE...", "Tell what FILE is and which processes made it (Noel)." },
     { "xargs", t_xargs, "[OPTION]... COMMAND [INITIAL-ARGS]...", "Build and execute command lines from standard input." },
     { "xxd", t_xxd, "[-p] [-c COLS] [-s SEEK] [-l LEN] [FILE]", "Make a hex dump, or plain hex with -p." },
