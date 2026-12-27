@@ -2957,11 +2957,12 @@ static int n_offline(const char *ifname, int off)
     if ((f = fopen(path, "r"))) {
         while (fgets(line, sizeof line, f)) {
             if (sscanf(line, "%7s", word) == 1 && !strcmp(word, "off")) continue;
-            if (len + strlen(line) < sizeof keep) { strcpy(keep + len, line); len += strlen(line); }
+            if (len + strlen(line) + 6 > sizeof keep) { fprintf(stderr, "%s: %s is too long\n", prog, path); fclose(f); return 1; }
+            strcpy(keep + len, line); len += strlen(line);
         }
         fclose(f);
     }
-    if (off && len + 5 < sizeof keep) len += snprintf(keep + len, sizeof keep - len, "%soff\n", len && keep[len - 1] != '\n' ? "\n" : "");
+    if (off) len += snprintf(keep + len, sizeof keep - len, "%soff\n", len && keep[len - 1] != '\n' ? "\n" : "");
     mkdir("/etc/net", 0755);
     unlink(tmp);
     if ((fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0) { perr("%s", tmp); return 1; }
