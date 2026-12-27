@@ -105,3 +105,9 @@ Noel
 
 On Noel (and FreeBSD) `./build.sh` builds rifle the same way, on c.h's FreeBSD system calls, with clang and lld:
 no libc there either. rifle finds itself by kern.proc.pathname there, as it does by /proc/self/exe on Linux.
+
+Name and logo
+-------------
+
+The code is free to use, change and share under its license. The Chamesle name, the layered C logo and Taupi
+stand for the Chamesle Project: please give your own version its own name and logo.
