@@ -25,7 +25,8 @@ What's in so far
 expand expr factor false fgrep find fold grep groups head hostid hostname id install join link ln logname ls md5sum mkdir
 mkfifo mknod mktemp mv nice nl nohup nproc od paste printenv printf pwd readlink realpath rm rmdir sed seq
 sha1sum sha224sum sha256sum sha384sum sha512sum shuf sleep sort split stat sum sync tac tail tee test
-timeout touch tr true truncate tsort tty uname unexpand uniq unlink wc whoami yes
+timeout touch tr true truncate tsort tty uname unexpand uniq unlink wc whoami yes, and sh, make, doas and net below;
+`rifle --list` says all of them
 
 Also: joey, the editor (^S save, ^X exit), and peek, the pager (j/k, space/b, g/G, / search, q), which takes out the colour codes and the overstrike git and man send it.
 
