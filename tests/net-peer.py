@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # the access point's side of a wpa2 handshake, honest and not, against net's. python3.12 -I tests/net-peer.py
 import hashlib,hmac,os,socket,struct,subprocess,sys
 here=os.path.dirname(os.path.abspath(__file__)); exe=sys.argv[1]

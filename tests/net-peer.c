@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (c) 2026 The Chamesle Project */
 /* net's handshake on a socket: frames in and out on fd 3, the keys it would put in on stdout. net-peer.py is the access point */
 #include "../c.h"
 #define main rifle_main

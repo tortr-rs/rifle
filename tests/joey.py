@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 """joey in a terminal of its own: editing, screens, refusals, and kills while it saves. tests/joey.py [JOEY]"""
 import os,pty,shutil,tempfile,time,select,struct,fcntl,termios,signal,random,re,sys,stat,unicodedata
 J=os.path.abspath(sys.argv[1]) if len(sys.argv)>1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))+'/bin/joey'

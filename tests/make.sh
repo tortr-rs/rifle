@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # runs every case of tests/make-cases under GNU make and under rifle's make, compares stdout, stderr and the exit status.
 # a case says $X make ...: under GNU that is GNU make from /usr/bin, here it is rifle's, from bin/
 # usage: tests/make.sh [pattern]

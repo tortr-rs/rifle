@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # what wifictl must refuse: doas lets wheel run it as root without a password
 cd "$(dirname "$0")/.."
 bad=0

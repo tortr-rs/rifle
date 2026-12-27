@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 The Chamesle Project
 # run every case under GNU and under rifle, compare stdout and exit status.
 # a case says $X cat f. under GNU that's /usr/bin/env -- cat f. under rifle it's cat found in rifle's bin/, the plain
 # name, the way you'd use it, with everything else in the case (ls, find, sort...) still the system's

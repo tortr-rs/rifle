@@ -1,8 +1,12 @@
 rifle
 =====
 
-Chamesle's system utils in one C file: the shell, the everyday commands, make, doas and net. No GNU in it, no libc
-under it: it's built on c.h, the one-file libc of Chamesle.
+The system utils of [Chamesle GNU/Noel](https://chamesle.org) in one C file: net, the network; wifictl, Wi-Fi for a desktop; doas;
+faraday, which cuts every connection at once; joey, the editor, and peek, the pager; and free, killall, pgrep, watch, tree, hexdump
+and more. They stand beside GNU's commands and Bash, which a Chamesle system has under their own names.
+
+rifle also has a shell, make and the everyday commands of its own, for where one small static program has to do: a rescue
+stick, an initramfs, a container. It is built on c.h, the one-file libc of Chamesle, with nothing under it.
 
 cat, ls, cp and the rest are links to the one program, and it runs whichever name it was called by.
 You type `cat`, not `rifle cat`.
@@ -33,8 +37,8 @@ Also: joey, the editor (^S save, ^X exit), and peek, the pager (j/k, space/b, g/
 sh
 --
 
-rifle has a POSIX shell, `sh`. It is not one of the links `--install` makes, so it does not take over the
-system's `/bin/sh` by itself: `./build.sh` links it as `bin/sh`, and anywhere else it is `rifle sh` or a link
+rifle has a POSIX shell, `sh`. It is not one of the links `--install` makes, so the system's `/bin/sh`
+stays what it is, Bash on Chamesle: `./build.sh` links it as `bin/sh`, and anywhere else it is `rifle sh` or a link
 made by hand (`ln -s rifle sh`, or `-sh` for a login shell).
 
     sh -c 'command'          sh script [arg]...          sh -s < script          sh -n script (syntax only)
@@ -112,8 +116,14 @@ Noel
 On Noel (and FreeBSD) `./build.sh` builds rifle the same way, on c.h's FreeBSD system calls, with clang and lld:
 no libc there either. rifle finds itself by kern.proc.pathname there, as it does by /proc/self/exe on Linux.
 
+Licence
+-------
+
+GPL 3 or later, in [LICENSE](LICENSE). c.h, the C library it is built on, is LGPL 3 or later, in [COPYING.LESSER](COPYING.LESSER).
+Copyright (c) 2026 The Chamesle Project.
+
 Name and logo
 -------------
 
-The code is free to use, change and share under its license. The Chamesle name, the layered C logo and Taupi
+The code is free to use, change and share under its licence. The Chamesle name, the layered C logo and Taupi
 stand for the Chamesle Project: please give your own version its own name and logo.
