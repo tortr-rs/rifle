@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (c) 2026 The Chamesle Project */
-/* rifle: coreutils in one C file, on c.h. cat, ls, cp and the rest are links to this program, it runs
+/* rifle: Chamesle's system utils in one C file, on c.h. net, doas, joey and the rest are links to this program, it runs
  * whichever name it was called by. build.sh makes them in bin/, "rifle --install DIR" anywhere else. */
 #include "c.h"
 
