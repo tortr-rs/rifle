@@ -15015,6 +15015,7 @@ static int t_free(int argc, char **argv)
     bc = buffers + cached + srecl;
     used = total - mfree - bc;
     if (used < 0) used = total - mfree;
+    if (!strstr(buf, "MemAvailable:")) avail = mfree + bc;   /* Noel has no such line */
     printf("%15s%12s%12s%12s%12s%12s\n", "total", "used", "free", "shared", "buff/cache", "available");
     mv[0] = total; mv[1] = used; mv[2] = mfree; mv[3] = shmem; mv[4] = bc; mv[5] = avail;
     sv[0] = stotal; sv[1] = stotal - sfree; sv[2] = sfree; sv[3] = sv[4] = sv[5] = 0;
