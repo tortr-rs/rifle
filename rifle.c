@@ -13617,6 +13617,56 @@ static const char *st_char(unsigned char c, char *buf)
     return buf;
 }
 
+#ifdef __FreeBSD__
+/* Noel has other bits for the same modes: { which, here, Noel's } */
+static const struct { int type; unsigned here, noel; } st_bits[] = {
+    { SM_I, 0x29ff, 0x29ff }, { SM_I, 0x4000, 0x4000 }, { SM_I, 0x400, 0x200 }, { SM_I, 0x1000, 0x400 },
+    { SM_O, 1, 1 }, { SM_O, 4, 2 }, { SM_O, 0x1800, 4 }, { SM_O, 8, 0x10 }, { SM_O, 0x10, 0x20 }, { SM_O, 0x20, 0x40 },
+    { SM_C, 0x10, 0x100 }, { SM_C, 0x20, 0x200 }, { SM_C, 0x40, 0x400 }, { SM_C, 0x80, 0x800 }, { SM_C, 0x100, 0x1000 }, { SM_C, 0x200, 0x2000 },
+    { SM_C, 0x400, 0x4000 }, { SM_C, 0x800, 0x8000 }, { SM_C, 0x80000000, 0x30000 },
+    { SM_L, 1, 0x80 }, { SM_L, 2, 0x100 }, { SM_L, 8, 8 }, { SM_L, 0x10, 2 }, { SM_L, 0x20, 4 }, { SM_L, 0x40, 0x10 }, { SM_L, 0x80, 0x80000000 },
+    { SM_L, 0x100, 0x400000 }, { SM_L, 0x200, 0x40 }, { SM_L, 0x400, 0x20 }, { SM_L, 0x800, 1 }, { SM_L, 0x1000, 0x800000 }, { SM_L, 0x8000, 0x400 },
+    { SM_L, 0x10000, 0x800 }, { 0, 0, 0 } };
+static const signed char st_cc[19] = { 8, 9, 3, 5, 0, 17, 16, -1, 12, 13, 10, 1, 6, 15, 4, 14, 2, -1, -1 };
+
+static int st_get(int fd, struct ktermios *t)
+{
+    struct termios n;
+    unsigned *f = &n.c_iflag, h;
+    int i, j;
+    if (ioctl(fd, TCGETS, &n) < 0) return -1;
+    memset(t, 0, sizeof *t);
+    for (i = 0; st_bits[i].here; i++) {
+        h = f[st_bits[i].type] & st_bits[i].noel;
+        *st_field(t, st_bits[i].type) |= st_bits[i].here == st_bits[i].noel ? h : h == st_bits[i].noel ? st_bits[i].here : 0;
+    }
+    for (i = 0; i < 19; i++) if (st_cc[i] >= 0) t->cc[i] = n.c_cc[st_cc[i]] == 255 ? 0 : n.c_cc[st_cc[i]];    /* 255: none */
+    t->ispeed = n.c_ispeed; t->ospeed = n.c_ospeed;
+    for (j = 0; st_speeds[j].speed >= 0 && st_speeds[j].speed != (long)t->ospeed; j++) ;
+    t->cflag |= st_speeds[j].speed < 0 ? 0x1000 : st_speeds[j].code;
+    return 0;
+}
+
+static int st_put(int fd, struct ktermios *t)
+{
+    struct termios n;
+    unsigned *f = &n.c_iflag, h;
+    int i;
+    if (ioctl(fd, TCGETS, &n) < 0) return -1;
+    for (i = 0; st_bits[i].here; i++) {
+        h = *st_field(t, st_bits[i].type) & st_bits[i].here;
+        f[st_bits[i].type] &= ~st_bits[i].noel;
+        f[st_bits[i].type] |= st_bits[i].here == st_bits[i].noel ? h : h == st_bits[i].here ? st_bits[i].noel : 0;
+    }
+    for (i = 0; i < 19; i++) if (st_cc[i] >= 0) n.c_cc[st_cc[i]] = t->cc[i] || i == 5 || i == 6 ? t->cc[i] : 255;
+    n.c_ispeed = t->ispeed; n.c_ospeed = t->ospeed;
+    return ioctl(fd, TCSETSW, &n);
+}
+#else
+static int st_get(int fd, struct ktermios *t) { return ioctl(fd, 0x802c542a, t); }
+static int st_put(int fd, struct ktermios *t) { return ioctl(fd, 0x402c542b, t); }
+#endif
+
 static void st_norm(struct ktermios *t)
 {
     int j;
@@ -13746,7 +13796,7 @@ static int t_stty(int argc, char **argv)
         else sv[ns++] = argv[a];
     }
     if (dev) { fd = open(dev, O_RDONLY | O_NONBLOCK); if (fd < 0) { perr("%s", dev); return 1; } }
-    if (ioctl(fd, 0x802c542a, &t) < 0) { say("%s: %s", dev ? dev : "'standard input'", strerror(errno)); return 1; }
+    if (st_get(fd, &t) < 0) { say("%s: %s", dev ? dev : "'standard input'", strerror(errno)); return 1; }
     st_norm(&t);
     orig = t;
     if (ioctl(fd, TIOCGWINSZ, &ws) == 0) havews = 1;
@@ -13862,8 +13912,8 @@ static int t_stty(int argc, char **argv)
     }
     if (nset && memcmp(&t, &orig, sizeof t) != 0) {
         struct ktermios back;
-        if (ioctl(fd, 0x402c542b, &t) < 0) { say("%s: %s", dev ? dev : "'standard input'", strerror(errno)); return 1; }
-        if (ioctl(fd, 0x802c542a, &back) < 0 || (st_norm(&back), 0) || back.iflag != t.iflag || back.oflag != t.oflag || (back.cflag & ~0xf0000000u) != (t.cflag & ~0xf0000000u) || back.lflag != t.lflag || memcmp(back.cc, t.cc, 19))
+        if (st_put(fd, &t) < 0) { say("%s: %s", dev ? dev : "'standard input'", strerror(errno)); return 1; }
+        if (st_get(fd, &back) < 0 || (st_norm(&back), 0) || back.iflag != t.iflag || back.oflag != t.oflag || (back.cflag & ~0xf0000000u) != (t.cflag & ~0xf0000000u) || back.lflag != t.lflag || memcmp(back.cc, t.cc, 19))
             die(1, "%s: unable to perform all requested operations", dev ? dev : "'standard input'");
     }
     return finish_stdout() ? 1 : 0;
